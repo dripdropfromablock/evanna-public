@@ -43,6 +43,7 @@ static auto feedbackDue = std::chrono::steady_clock::now();
 static int feedbackPacketStatus = LIBUSB_TRANSFER_COMPLETED;
 static unsigned feedbackLength = 3;
 static int dataFault = 0;
+static bool dataFaultSticky = false;  // the fault repeats on every data completion
 static int dataCredits = 0;
 static std::vector<uint8_t> completedAudio;
 static bool holdFeedback = false, feedbackHeld = false;
@@ -204,6 +205,11 @@ int libusb_handle_events_timeout_completed(libusb_context* ctx, timeval*, int*) 
         }
         if (dataFault == 1) transfer->iso_packet_desc[0].status = LIBUSB_TRANSFER_ERROR;
         if (dataFault == 2) --transfer->iso_packet_desc[0].actual_length;
+        // 5 and 6: every packet of the transfer fails or comes up short, which stops the stream at once.
+        for (int i = 0; i < transfer->num_iso_packets && (dataFault == 5 || dataFault == 6); ++i) {
+            if (dataFault == 5) transfer->iso_packet_desc[i].status = LIBUSB_TRANSFER_ERROR;
+            else if (transfer->iso_packet_desc[i].actual_length > 0) --transfer->iso_packet_desc[i].actual_length;
+        }
         if (dataFault == 3) transfer->status = LIBUSB_TRANSFER_NO_DEVICE;
         if (dataFault == 0 || dataFault == 4) {
             for (int i = 0; i < transfer->num_iso_packets; ++i) {
@@ -211,7 +217,7 @@ int libusb_handle_events_timeout_completed(libusb_context* ctx, timeval*, int*) 
                 completedAudio.insert(completedAudio.end(), bytes, bytes + transfer->iso_packet_desc[i].length);
             }
         }
-        dataFault = 0;
+        if (!dataFaultSticky) dataFault = 0;
     }
     const bool audioCompletion = transfer->status == LIBUSB_TRANSFER_COMPLETED && !(transfer->endpoint & 0x80);
     lock.unlock();
@@ -258,7 +264,7 @@ static void reset() {
     feedbackDue = std::chrono::steady_clock::now();
     feedbackPacketStatus = LIBUSB_TRANSFER_COMPLETED;
     feedbackLength = 3;
-    dataFault = 0;
+    dataFault = 0; dataFaultSticky = false;
     dataCredits = 0; completedAudio.clear();
     holdFeedback = feedbackHeld = false;
     volumes.clear(); volumeWrites.clear(); muteWrites = muteState = 0;
@@ -581,6 +587,26 @@ static void feedbackResubmitFailureStopsStream() {
     CHECK(output.close());
 }
 
+static void oneDroppedPacketPlaysOn() {
+    for (int fault : {1, 2}) {
+        reset();
+        UsbStreamer output;
+        CHECK(openAndStart(output));
+        {
+            std::lock_guard<std::mutex> lock(queueMutex);
+            dataCredits = 6; dataFault = fault; // the first completion drops one packet, the next five are clean
+            queueChanged.notify_all();
+        }
+        const auto until = std::chrono::steady_clock::now() + 3s;
+        while (audioCompletions < 6 && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(1ms);
+        CHECK(audioCompletions >= 6);
+        CHECK(output.stats().transferErrors == 0 && !output.stats().disconnected);
+        CHECK(output.stats().droppedPackets == 1 && output.stats().droppedSinceOpen == 1);
+        allowCallbacks();
+        CHECK(output.close());
+    }
+}
+
 static void packetFailuresStopStream() {
     for (int fault : {1, 2, 3}) {
         reset();
@@ -590,6 +616,7 @@ static void packetFailuresStopStream() {
         {
             std::lock_guard<std::mutex> lock(queueMutex);
             dataFault = fault;
+            dataFaultSticky = fault != 3; // drops must persist to stop the stream; removal stops it at once
             queueChanged.notify_all();
         }
         waitForTransportFailure(output);
@@ -1080,7 +1107,8 @@ static void drainFailureAndStopNeverClaimCompletion() {
             CHECK(pcmTransfer != pending.end());
             std::rotate(pending.begin(), pcmTransfer, pcmTransfer + 1);
         }
-        if (scenario >= 1 && scenario <= 3) giveData(1, scenario); // packet error, short packet, unplug
+        // Whole-transfer packet errors, whole-transfer short packets, unplug. A single dropped packet plays on.
+        if (scenario >= 1 && scenario <= 3) giveData(1, scenario == 1 ? 5 : scenario == 2 ? 6 : 3);
         if (scenario == 4) {
             std::lock_guard<std::mutex> lock(queueMutex);
             failSubmitAt = submits + 1; dataCredits = 1; queueChanged.notify_all();
@@ -1153,20 +1181,56 @@ static void readinessLossDuringDrainFails() {
     }
 }
 
-static void resamplerDrainCompletesTheReferenceTail() {
+static void floatHeadroomReachesTheUsbPackets() {
+    reset(); UsbStreamer output;
+    CHECK(openAndStart(output, false, true));
+    const double attenuated = 1.25 * std::pow(10.0, -6.0 / 20.0);
+    std::vector<double> pcm(2000 * 2);
+    for (size_t i = 0; i < pcm.size(); i += 2) { pcm[i] = attenuated; pcm[i + 1] = -attenuated; }
+    const double peaks[] = {1.25, -1.25};
+    CHECK(output.writeFloating(pcm.data(), 2000) == 2000);
+    CHECK(output.stats().clippedSamples == 0);
+    CHECK(output.writeFloating(peaks, 1) == 1 && output.stats().clippedSamples == 2);
+    auto draining = std::async(std::launch::async, [&] { return output.drain(); });
+    waitForEof(output);
+    giveData(64);
+    CHECK(draining.wait_for(2s) == std::future_status::ready && draining.get());
+    giveData(0);
+    const auto stats = output.stats();
+    CHECK(stats.framesCompleted == 2001 && stats.underruns == 0 && stats.transferErrors == 0);
+    std::vector<uint8_t> bytes;
+    { std::lock_guard<std::mutex> lock(queueMutex); bytes = completedAudio; }
+    const auto sample = [&](size_t n) { const int raw = int(bytes[n * 2]) | (int(bytes[n * 2 + 1]) << 8); return raw >= 32768 ? raw - 65536 : raw; };
+    size_t first = 0;
+    while (first + 1 < bytes.size() / 4 && std::abs(sample(first * 2)) < 1000) ++first;
+    CHECK((first + 2001) * 4 <= bytes.size());
+    for (size_t frame = first; frame < first + 2000; ++frame) {
+        CHECK(std::abs(sample(frame * 2) - attenuated * 32768.0) <= 3.5);
+        CHECK(std::abs(sample(frame * 2 + 1) + attenuated * 32768.0) <= 3.5);
+    }
+    CHECK(sample((first + 2000) * 2) >= 32765 && sample((first + 2000) * 2 + 1) <= -32765);
+    allowCallbacks(); CHECK(output.close());
+    std::printf("Direct USB float64 to 16-bit packets: peak %.9f, 2001 completed frames, two output clips\n", attenuated);
+}
+
+static void resamplerDrainCompletesTheReferenceTail(bool floating) {
     reset(); UsbStreamer output;
     CHECK(openAndStart(output, false, true, 44100));
     std::vector<int32_t> pcm(4410 * 2, 0);
     pcm[0] = pcm[pcm.size() - 40] = 536870912;
     pcm[1] = pcm[pcm.size() - 39] = -536870912;
     std::vector<float> input(pcm.size()), reference(6000 * 2);
-    for (size_t i = 0; i < pcm.size(); ++i) input[i] = float(double(pcm[i]) / 2147483648.0);
+    std::vector<double> floatPcm(pcm.size());
+    for (size_t i = 0; i < pcm.size(); ++i) {
+        floatPcm[i] = floating ? double(pcm[i]) / 536870912.0 * 1.15 : double(pcm[i]) / 2147483648.0;
+        input[i] = static_cast<float>(floatPcm[i]);
+    }
     SRC_DATA data{};
     data.data_in = input.data(); data.input_frames = 4410;
     data.data_out = reference.data(); data.output_frames = 6000;
     data.src_ratio = 48000.0 / 44100; data.end_of_input = 1;
     CHECK(src_simple(&data, SRC_SINC_BEST_QUALITY, 2) == 0 && data.output_frames_gen > 0);
-    CHECK(output.write(pcm.data(), 4410) == 4410);
+    CHECK((floating ? output.writeFloating(floatPcm.data(), 4410) : output.write(pcm.data(), 4410)) == 4410);
     CHECK(output.stats().framesQueued < uint64_t(data.output_frames_gen));
     auto draining = std::async(std::launch::async, [&] { return output.drain(); });
     waitForEof(output);
@@ -1195,7 +1259,33 @@ static void resamplerDrainCompletesTheReferenceTail() {
     while (first + 1 < bytes.size() / 4 && std::abs(sample(first * 2)) < 1000) ++first;
     CHECK((first + size_t(data.output_frames_gen)) * 4 <= bytes.size());
     for (long frame = 0; frame < data.output_frames_gen; ++frame) for (int ch = 0; ch < 2; ++ch)
-        CHECK(std::abs(sample((first + size_t(frame)) * 2 + ch) - double(reference[size_t(frame) * 2 + ch]) * 32768.0) <= 3.5);
+        CHECK(std::abs(sample((first + size_t(frame)) * 2 + ch) -
+            double(reference[size_t(frame) * 2 + ch]) * UsbStreamer::kResampleHeadroom * 32768.0) <= 3.5);
+    allowCallbacks(); CHECK(output.close());
+}
+
+// Evanna 2026-11-13: converting a loud master's rate overshot full scale and was clipped (heard as slight distortion).
+static void fullScaleSquareDoesNotClipWhenResampled() {
+    reset(); UsbStreamer output;
+    CHECK(openAndStart(output, false, true, 44100));
+    std::vector<int32_t> pcm(4410 * 2);
+    // ±0.85 (-1.4 dBFS), 441 Hz: converted it peaks near +0.7 dBFS, like the loud masters measured. A full-scale square
+    // peaks at +2.1 dBFS, past what 2 dB of headroom covers.
+    for (size_t i = 0; i < pcm.size(); ++i) pcm[i] = (i / 2) % 100 < 50 ? 1825361101 : -1825361101;
+    // The same square without headroom overshoots full scale, so this test can fail.
+    std::vector<float> input(pcm.size()), plain(6000 * 2);
+    for (size_t i = 0; i < pcm.size(); ++i) input[i] = float(double(pcm[i]) / 2147483648.0);
+    SRC_DATA data{};
+    data.data_in = input.data(); data.input_frames = 4410;
+    data.data_out = plain.data(); data.output_frames = 6000;
+    data.src_ratio = 48000.0 / 44100; data.end_of_input = 1;
+    CHECK(src_simple(&data, SRC_SINC_BEST_QUALITY, 2) == 0);
+    float peak = 0;
+    for (long i = 0; i < data.output_frames_gen * 2; ++i) peak = std::max(peak, std::abs(plain[size_t(i)]));
+    if (!(peak > 1.0f && peak * UsbStreamer::kResampleHeadroom < 1.0f)) std::printf("square peak %f\n", double(peak));
+    CHECK(peak > 1.0f && peak * UsbStreamer::kResampleHeadroom < 1.0f);
+    CHECK(output.write(pcm.data(), 4410) == 4410);
+    CHECK(output.stats().framesQueued > 0 && output.stats().clippedSamples == 0);
     allowCallbacks(); CHECK(output.close());
 }
 
@@ -1263,7 +1353,10 @@ int main() {
     drainFailureAndStopNeverClaimCompletion();
     outOfOrderCompletionAndRealGaps();
     readinessLossDuringDrainFails();
-    resamplerDrainCompletesTheReferenceTail();
+    floatHeadroomReachesTheUsbPackets();
+    resamplerDrainCompletesTheReferenceTail(false);
+    resamplerDrainCompletesTheReferenceTail(true);
+    fullScaleSquareDoesNotClipWhenResampled();
     blockedConverterTailSharesDrainDeadlineAndStop();
     resampledStartWaitsForATransferBeforeCountingStarvation();
     converterTailDoesNotEraseAnEarlierGap();
@@ -1287,6 +1380,7 @@ int main() {
     unusableFeedbackCannotStart();
     staleFeedbackUnblocksWriter();
     feedbackResubmitFailureStopsStream();
+    oneDroppedPacketPlaysOn();
     packetFailuresStopStream();
     lateValidFeedbackCannotReviveStream();
     invalidFirstValueDoesNotPoisonFeedbackFormat();

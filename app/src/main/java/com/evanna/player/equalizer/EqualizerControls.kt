@@ -2,20 +2,21 @@ package com.evanna.player.equalizer
 
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.ui.unit.DpSize
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.TextAutoSize
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Check
 import com.evanna.player.EvannaDesign
 import com.evanna.player.ui.*
 import androidx.compose.runtime.*
@@ -44,7 +45,6 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
@@ -74,11 +74,6 @@ internal class EqPalette(val card: Color, val chip: Color, val track: Color, val
 internal fun eqPalette(): EqPalette {
     val c = EvannaDesign.colorScheme
     return when (LocalLookStyle.current.look) {
-        EvannaLook.EVANNA -> EqPalette(card = c.surfaceContainer, chip = c.surfaceContainerHigh, track = c.surfaceContainerHighest,
-            line = c.outlineVariant, accent = c.primary, fill = c.primary,
-            onFill = c.onPrimary, accentSoft = c.primary.copy(alpha = 0.16f), grid = c.onSurface.copy(alpha = 0.10f), zero = c.onSurface.copy(alpha = 0.30f),
-            text = c.onSurface, muted = c.onSurfaceVariant, tonal = c.secondaryContainer, onTonal = c.onSecondaryContainer,
-            segment = Color.Transparent, whiteThumbs = false)
         EvannaLook.APPLE_DARK -> EqPalette(card = c.surfaceContainer, chip = c.surfaceContainerHigh, track = c.surfaceContainerHighest,
             line = Color.Transparent, accent = c.primary, fill = c.secondaryContainer, onFill = c.onSecondaryContainer,
             accentSoft = c.primary.copy(alpha = 0.18f), grid = c.onSurface.copy(alpha = 0.08f), zero = c.onSurface.copy(alpha = 0.26f), text = c.onSurface, muted = c.onSurfaceVariant,
@@ -128,60 +123,26 @@ internal fun EqCard(modifier: Modifier = Modifier, content: @Composable ColumnSc
     }
 }
 
-/** Graphic | Parametric uses an outlined bar in Evanna dark and a solid segmented control in the other looks. */
+/** Graphic | Parametric: the app's iOS segmented control. */
 @Composable
-internal fun EqSegments(options: List<String>, selected: Int, onSelect: (Int) -> Unit, modifier: Modifier = Modifier, small: Boolean = false,
-    enabled: Boolean = true) {
-    val p = eqPalette(); val apple = LocalLookStyle.current.look.apple
-    val outer = if (apple) RoundedCornerShape(9.dp) else EvannaDesign.shapes.small
-    val position by animateFloatAsState(selected.toFloat(), EvannaMotion.enter, label = "EQ segment selection")
-    Row(modifier.fillMaxWidth().heightIn(min = if (apple || small) 32.dp else 40.dp).height(IntrinsicSize.Min).clip(outer)
-        .then(if (apple) Modifier.background(p.segment) else Modifier.border(1.dp, p.line, outer)).padding(2.dp)
-        .slidingSelectionPill(options.size, { position }) { p.text.copy(alpha = SELECTION_PILL_ALPHA) }
-        .selectableGroup().graphicsLayer { alpha = if (enabled) 1f else 0.6f }) {
-        options.forEachIndexed { index, label ->
-            Box(Modifier.weight(1f).fillMaxHeight().clip(CircleShape)
-                .selectable(index == selected, enabled = enabled, role = Role.Tab) { onSelect(index) },
-                contentAlignment = Alignment.Center) {
-                Text(label, style = eqText(if (apple || small) 13.sp else 14.sp, 18.sp, FontWeight.Medium), color = p.text, maxLines = 1)
-            }
-        }
-    }
-}
+internal fun EqSegments(options: List<String>, selected: Int, onSelect: (Int) -> Unit, modifier: Modifier = Modifier,
+    enabled: Boolean = true) = SingleChoiceSegmentedButtonRow(options, selected, onSelect, modifier, enabled)
 
-/** Band types use a checked outline or a filled capsule according to the selected layout. */
+/** Band types: a filled capsule, accent-filled when selected. */
 @Composable
 internal fun EqChip(label: String, selected: Boolean, enabled: Boolean, onClick: () -> Unit) {
-    val p = eqPalette(); val apple = LocalLookStyle.current.look.apple
-    val shape = if (apple) CircleShape else RoundedCornerShape(8.dp)
-    Row(Modifier.heightIn(min = 30.dp).clip(shape)
-        .then(when { apple -> Modifier.background(if (selected) p.fill else p.chip); selected -> Modifier.background(p.tonal); else -> Modifier.border(1.dp, p.line, shape) })
+    val p = eqPalette()
+    Row(Modifier.heightIn(min = 30.dp).clip(CircleShape).background(if (selected) p.fill else p.chip)
         .selectable(selected, enabled = enabled, role = Role.RadioButton, onClick = onClick)
-        .padding(start = if (selected && !apple) 6.dp else 10.dp, end = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-        if (selected && !apple) {
-            Icon(Icons.Filled.Check, contentDescription = null, tint = p.onTonal, modifier = Modifier.size(16.dp))
-            Spacer(Modifier.width(4.dp))
-        }
-        Text(label, style = eqText(13.sp, 18.sp, FontWeight.Medium), maxLines = 1,
-            color = when { apple && selected -> p.onFill; apple -> p.text; selected -> p.onTonal; else -> p.muted })
+        .padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(label, style = eqText(13.sp, 18.sp, FontWeight.Medium), maxLines = 1, color = if (selected) p.onFill else p.text)
     }
 }
 
-/** A 51 × 31 dp switch with a contrasting 27 dp knob. */
+/** The app's iOS switch, with a name for TalkBack. */
 @Composable
 internal fun AppleSwitch(checked: Boolean, enabled: Boolean, description: String, onChange: (Boolean) -> Unit) {
-    val p = eqPalette(); val dark = LocalLookStyle.current.look.dark
-    val knob by animateDpAsState(if (checked) 22.dp else 2.dp, label = "switch knob")
-    // The fade is a layer that always stays (see EqSegments); the knob moves in the layout step, without recomposing.
-    Box(Modifier.sizeIn(minWidth = 51.dp, minHeight = 48.dp)
-        .toggleable(checked, enabled = enabled, role = Role.Switch, onValueChange = onChange).semantics { contentDescription = description },
-        contentAlignment = Alignment.Center) {
-        Box(Modifier.size(51.dp, 31.dp).graphicsLayer { alpha = if (enabled) 1f else 0.5f }.clip(CircleShape)
-            .background(if (checked) p.fill else if (dark) Color(0xFF393939) else Color(0xFFE9E9E9))) {
-            Box(Modifier.offset { IntOffset(knob.roundToPx(), 2.dp.roundToPx()) }.size(27.dp).shadow(2.dp, CircleShape)
-                .background(if (checked) p.onFill else Color.White, CircleShape))
-        }
-    }
+    Switch(checked, onChange, Modifier.semantics { contentDescription = description }, enabled)
 }
 
 private fun DrawScope.thumb(p: EqPalette, center: Offset) {
@@ -198,25 +159,53 @@ private fun DrawScope.thumb(p: EqPalette, center: Offset) {
 
 /**
  * The response curve (the mockup's plot): ±15 dB on a log axis from 20 Hz to 24 kHz at 48 kHz, one point per 2 dp,
- * tinted down to 0 dB, with frequency labels under it. Parametric screens add a handle per band; the chosen one is a ring.
+ * tinted down to 0 dB, with frequency labels under it. Each parametric band has a handle; the chosen one is a ring.
+ * With the callbacks, a drag near a handle moves that band and a tap elsewhere adds one there.
  */
 @Composable
-internal fun EqCurve(config: EqualizerConfig, plotHeight: Dp, handles: List<Pair<Float, Float>> = emptyList(), selected: Int = -1) {
+internal fun EqCurve(config: SoundConfig, plotHeight: Dp, handles: List<Pair<Float, Float>> = emptyList(), selected: Int = -1,
+    onSelect: ((Int) -> Unit)? = null, onHandle: ((Int, Float, Float) -> Unit)? = null, onAdd: ((Float, Float) -> Unit)? = null) {
     val p = eqPalette()
     val measurer = rememberTextMeasurer()
     val edge = eqText(10.sp, 12.sp).copy(color = p.muted)
     val axis = eqText(10.5.sp, 14.sp).copy(color = p.muted)
-    val split = config.bands.any { it.channels != 0 }
+    val latestHandles by rememberUpdatedState(handles)
+    val move by rememberUpdatedState(onHandle)
+    val add by rememberUpdatedState(onAdd)
+    val select by rememberUpdatedState(onSelect)
     // The axis labels get one line under the plot: 18 dp at the normal font size, more at large ones.
     val labels = plotHeight + 4.dp + with(LocalDensity.current) { 14.sp.toDp() }
+    val l0 = log10(20f); val l1 = log10(24000f)
     BoxWithConstraints(Modifier.fillMaxWidth().semantics { contentDescription = "EQ curve, plus and minus 15 dB" }) {
         val count = max(2, (maxWidth.value / 2f).toInt() + 1)
-        val frequencies = remember(count) { curveFrequencies(count) }
-        val left = remember(config, count) { equalizerCurveDb(config, frequencies, channel = 0) }
-        val right = remember(config, count, split) { if (split) equalizerCurveDb(config, frequencies, channel = 1) else null }
-        Canvas(Modifier.fillMaxWidth().height(labels)) {
+        val frequencies = remember(count) { DoubleArray(count) { 10.0.pow(log10(20.0) + (log10(24000.0) - log10(20.0)) * it / (count - 1)) } }
+        val left = remember(config, count) { soundCurveDb(config, frequencies) }
+        Canvas(Modifier.fillMaxWidth().height(labels)
+            .pointerInput(onHandle != null) {
+                if (onHandle == null) return@pointerInput
+                val h = plotHeight.toPx()
+                fun hz(px: Float) = 10f.pow(l0 + (px / size.width).coerceIn(0f, 1f) * (l1 - l0))
+                fun db(py: Float) = ((h / 2 - py) * 30f / h).coerceIn(-15f, 15f)
+                fun nearest(at: Offset): Int? = latestHandles.indices.minByOrNull { (handlePoint(latestHandles[it], size.width.toFloat(), h) - at).getDistance() }
+                    ?.takeIf { (handlePoint(latestHandles[it], size.width.toFloat(), h) - at).getDistance() <= 28.dp.toPx() }
+                var dragging: Int? = null
+                detectDragGestures(onDragStart = { at -> dragging = nearest(at)?.also { select?.invoke(it) } },
+                    onDragEnd = { dragging = null }, onDragCancel = { dragging = null }) { change, _ ->
+                    val i = dragging ?: return@detectDragGestures
+                    change.consume(); move?.invoke(i, hz(change.position.x), db(change.position.y))
+                }
+            }
+            .pointerInput(onAdd != null) {
+                if (onAdd == null) return@pointerInput
+                val h = plotHeight.toPx()
+                detectTapGestures { at ->
+                    if (at.y > h) return@detectTapGestures
+                    val hit = latestHandles.indexOfFirst { (handlePoint(it, size.width.toFloat(), h) - at).getDistance() <= 28.dp.toPx() }
+                    if (hit >= 0) select?.invoke(hit)
+                    else add?.invoke(10f.pow(l0 + (at.x / size.width).coerceIn(0f, 1f) * (l1 - l0)), ((h / 2 - at.y) * 30f / h).coerceIn(-15f, 15f))
+                }
+            }) {
             val w = size.width; val h = plotHeight.toPx(); val hair = 1.dp.toPx()
-            val l0 = log10(20f); val l1 = log10(24000f)
             fun x(f: Float) = (log10(f) - l0) / (l1 - l0) * w
             fun y(db: Float) = h / 2 - db * (h / 30f)
             for (db in listOf(-10f, -5f, 5f, 10f)) drawLine(p.grid, Offset(0f, y(db)), Offset(w, y(db)), hair)
@@ -230,7 +219,6 @@ internal fun EqCurve(config: EqualizerConfig, plotHeight: Dp, handles: List<Pair
             }
             val curve = path(left)
             drawPath(Path().apply { addPath(curve); lineTo(w, y(0f)); lineTo(0f, y(0f)); close() }, p.accentSoft)
-            right?.let { drawPath(path(it), p.accent.copy(alpha = 0.5f), style = Stroke(1.5.dp.toPx(), join = StrokeJoin.Round)) }
             drawPath(curve, p.accent, style = Stroke(2.2.dp.toPx(), join = StrokeJoin.Round))
             handles.forEachIndexed { i, (f, db) ->
                 val c = Offset(x(f.coerceIn(20f, 24000f)), y(db.coerceIn(-15f, 15f)))
@@ -254,14 +242,18 @@ internal fun EqCurve(config: EqualizerConfig, plotHeight: Dp, handles: List<Pair
     }
 }
 
+/** Where a (frequency, gain) handle sits on a plot [width] wide and [height] tall (20 Hz to 24 kHz, ±15 dB). */
+private fun handlePoint(handle: Pair<Float, Float>, width: Float, height: Float): Offset {
+    val l0 = log10(20f); val l1 = log10(24000f)
+    return Offset((log10(handle.first.coerceIn(20f, 24000f)) - l0) / (l1 - l0) * width, height / 2 - handle.second.coerceIn(-15f, 15f) * (height / 30f))
+}
+
 /** One graphic band: its gain above, a 116 dp track from −15 to +15 dB filled from 0, and its frequency below. Drag up or down. */
 @Composable
 internal fun BandSlider(gain: Float, label: String, description: String, enabled: Boolean, onGain: (Float) -> Unit) {
     val p = eqPalette()
-    val studio = !LocalLookStyle.current.look.apple
     val latest by rememberUpdatedState(onGain)
     val small = eqText(10.5.sp, 14.sp, FontWeight.Medium, tabular = true)
-        .let { if (studio) it.copy(fontFamily = FontFamily.Monospace) else it }
     Column(Modifier.width(28.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         Box(Modifier.padding(horizontal = 1.dp)) { FitText(eqShort(gain), small, p.muted) }
         Canvas(Modifier.padding(vertical = 6.dp).width(28.dp).height(116.dp)
@@ -278,11 +270,6 @@ internal fun BandSlider(gain: Float, label: String, description: String, enabled
             val cx = size.width / 2; val track = 4.dp.toPx(); val h = size.height
             val value = (15f - gain.coerceIn(-15f, 15f)) / 30f * h; val zero = h / 2
             drawRoundRect(p.track, Offset(cx - track / 2, 0f), Size(track, h), CornerRadius(track / 2))
-            if (studio) for (step in 1 until 6) {
-                if (step == 3) continue
-                val y = h * step / 6f
-                drawLine(p.line, Offset(cx + 4.dp.toPx(), y), Offset(cx + 8.dp.toPx(), y), 1.dp.toPx())
-            }
             drawLine(p.zero, Offset(cx - 8.dp.toPx(), zero), Offset(cx + 8.dp.toPx(), zero), 1.dp.toPx())
             drawRoundRect(p.accent, Offset(cx - track / 2, min(value, zero)), Size(track, abs(value - zero)), CornerRadius(track / 2))
             thumb(p, Offset(cx, value))
@@ -306,15 +293,12 @@ internal fun FitText(text: String, style: TextStyle, color: Color) {
  */
 @Composable
 internal fun EqKnob(value: Float, range: ClosedFloatingPointRange<Float>, fraction: Float, text: String, label: String, description: String,
-    enabled: Boolean, onValue: (Float) -> Unit) {
+    enabled: Boolean, unit: String = " dB", onValue: (Float) -> Unit) {
     val p = eqPalette()
-    val studio = !LocalLookStyle.current.look.apple
     val latest by rememberUpdatedState(onValue)
     val current by rememberUpdatedState(value)
     val measurer = rememberTextMeasurer()
-    val inside = eqText(12.sp, 16.sp, FontWeight.SemiBold, tabular = true).copy(
-        color = p.text, fontFamily = if (studio) FontFamily.Monospace else FontFamily.SansSerif,
-    )
+    val inside = eqText(12.sp, 16.sp, FontWeight.SemiBold, tabular = true).copy(color = p.text)
     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Canvas(Modifier.size(56.dp)
             .pointerInput(enabled) {
@@ -326,7 +310,7 @@ internal fun EqKnob(value: Float, range: ClosedFloatingPointRange<Float>, fracti
                 }
             }
             .semantics {
-                contentDescription = description; stateDescription = "$text dB"
+                contentDescription = description; stateDescription = "$text$unit"
                 progressBarRangeInfo = ProgressBarRangeInfo(value.coerceIn(range), range, steps = ((range.endInclusive - range.start) * 2).roundToInt() - 1)
                 if (enabled) setProgress { target -> latest(snapGain(target, range)); true } else disabled()
             }) {
@@ -355,15 +339,18 @@ internal fun EqHSlider(name: String, valueText: String, position: Float, centere
             Text(valueText, style = eqText(13.sp, 18.sp, FontWeight.Medium, tabular = true), color = p.text)
         }
         // The track sits 9 dp under the row, as drawn; the slider's 48 dp touch area reaches over its neighbours.
+        // Held, the track thickens and the knob lifts into glass, as the other sliders do.
+        val interaction = remember { MutableInteractionSource() }
+        val lift = rememberLift(interaction)
+        val glass = glassLiftOn()
+        val dark = LocalLookStyle.current.look.dark
+        val trackHeight by animateDpAsState(if (lift.value > 0.5f && enabled) 6.dp else 4.dp, label = "EQ track height")
         Box(Modifier.fillMaxWidth().height(13.dp)) {
-            Slider(value = position.coerceIn(0f, 1f), onValueChange = onPosition, enabled = enabled,
-                thumb = {
-                    Box(Modifier.size(if (p.whiteThumbs) 20.dp else 16.dp).then(if (p.whiteThumbs) Modifier.shadow(2.dp, CircleShape) else Modifier)
-                        .background(if (p.whiteThumbs) Color.White else p.accent, CircleShape))
-                },
+            Slider(value = position.coerceIn(0f, 1f), onValueChange = onPosition, enabled = enabled, interactionSource = interaction,
+                thumb = { GlassThumb(lift, glass && enabled, dark, DpSize(20.dp, 20.dp)) },
                 track = { state ->
-                    Canvas(Modifier.fillMaxWidth().height(4.dp)) {
-                        val f = state.value.coerceIn(0f, 1f); val r = CornerRadius(2.dp.toPx())
+                    Canvas(Modifier.fillMaxWidth().height(trackHeight)) {
+                        val f = state.value.coerceIn(0f, 1f); val r = CornerRadius(size.height / 2f)
                         drawRoundRect(p.track, cornerRadius = r)
                         val from = if (centered) min(f, 0.5f) else 0f; val to = if (centered) max(f, 0.5f) else f
                         drawRoundRect(p.accent, Offset(size.width * from, 0f), Size(size.width * (to - from), size.height), r)

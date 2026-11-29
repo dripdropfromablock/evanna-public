@@ -1,19 +1,30 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:tools="http://schemas.android.com/tools">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
-    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" tools:node="remove" />
+    <!-- Lets Evanna hand its own downloaded update to Android's installer; Android still asks the user each time. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <!-- Install-time permission Android 14+ requires to set and clear the bit-perfect USB mixer (explicit route only). -->
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Only Android 9 needs this to save a share card to Pictures/Evanna; newer Android saves there without it. -->
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
+    <!-- Lets Evanna see Instagram, so it can offer Instagram Stories for a share card only when Instagram is there. -->
+    <queries>
+        <package android:name="com.instagram.android" />
+    </queries>
     <application
         android:name=".EvannaApplication"
         android:allowBackup="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:icon="@drawable/ic_launcher"
         android:label="@string/app_name"
+        android:networkSecurityConfig="@xml/source_network_security"
         android:supportsRtl="true"
         android:theme="@style/Theme.Evanna">
         <!-- singleTop: a plugged-in DAC reaches the open screen (onNewIntent) instead of starting a second one. -->
@@ -28,11 +39,36 @@
             </intent-filter>
             <meta-data android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" android:resource="@xml/usb_audio_devices" />
         </activity>
+        <activity android:name=".webmusic.WebMusicActivity" android:exported="false"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:label="Download audio" android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".soulseek.SoulseekEngineActivity"
+            android:exported="false" android:label="Soulseek" />
+        <service android:name=".soulseek.SoulseekDownloadService"
+            android:exported="false" android:foregroundServiceType="dataSync" />
+        <service android:name=".torrent.TorrentDownloadService"
+            android:exported="false" android:foregroundServiceType="dataSync" />
+        <activity android:name=".torrent.TorrentDownloadActivity"
+            android:exported="true" android:label="Torrents">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="magnet" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" android:mimeType="application/x-bittorrent" />
+            </intent-filter>
+        </activity>
         <service android:name=".playback.PlaybackService" android:exported="true" android:foregroundServiceType="mediaPlayback">
             <intent-filter>
                 <action android:name="androidx.media3.session.MediaSessionService" />
             </intent-filter>
         </service>
+        <!-- Hears back from Android's installer when Evanna installs its own update. Only Evanna's reply reaches it. -->
+        <receiver android:name=".UpdateInstallReceiver" android:exported="false" />
         <provider android:name="androidx.core.content.FileProvider" android:authorities="${applicationId}.reports"
             android:exported="false" android:grantUriPermissions="true">
             <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/report_paths" />

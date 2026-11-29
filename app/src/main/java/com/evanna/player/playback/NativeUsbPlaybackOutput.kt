@@ -22,7 +22,6 @@ internal interface UsbDacConnection {
     val formats: List<DacFormat>
     val outputModes: List<OutputMode>
     val volumeRange: VolumeRange? get() = null
-    fun setEqualizer(bands: List<EqBand>, preampDb: Float)
     /** [cutHz] 0 turns it off. Fakes may ignore it: planned processing then disagrees and playback fails closed. */
     fun setCrossfeed(cutHz:Int,feedDb:Float) {}
     fun plan(source: PcmFormat, mode: OutputMode?): PlaybackPlan?
@@ -33,6 +32,7 @@ internal interface UsbDacConnection {
     fun setVolumeDb(db: Float): Boolean
     fun stats(): StreamStats
     fun write(buffer: ByteBuffer, frames: Int): Int
+    fun writeFloating(buffer: ByteBuffer, frames: Int): Int = error("This DAC connection does not accept float PCM")
     fun drain(): Boolean = false
     fun stop(): Boolean
     fun close()
@@ -89,11 +89,6 @@ internal class NativeUsbPlaybackOutput(
             return false
         calibration = value
         return true
-    }
-
-    @Synchronized override fun setEqualizer(bands: List<EqBand>, preampDb: Float) {
-        check(!closed && !restartBlocked)
-        dac.setEqualizer(bands, preampDb)
     }
 
     @Synchronized override fun setCrossfeed(level:Crossfeed) {
@@ -216,10 +211,14 @@ internal class NativeUsbPlaybackOutput(
         return drained && after.clockConfigured && after.feedbackReady && after.volumeVerified
     }
 
-    override fun write(buffer: ByteBuffer, frames: Int): Int {
+    override fun write(buffer: ByteBuffer, frames: Int): Int = writePcm(buffer, frames, floating = false)
+
+    override fun writeFloating(buffer: ByteBuffer, frames: Int): Int = writePcm(buffer, frames, floating = true)
+
+    private fun writePcm(buffer: ByteBuffer, frames: Int, floating: Boolean): Int {
         val ready = readiness()
         if (!ready.clockConfigured || !ready.feedbackReady || !ready.volumeVerified) return -1
-        return dac.write(buffer, frames)
+        return if (floating) dac.writeFloating(buffer, frames) else dac.write(buffer, frames)
     }
 
     @Synchronized override fun stop(): Boolean {

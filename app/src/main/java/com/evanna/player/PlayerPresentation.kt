@@ -3,7 +3,7 @@ package com.evanna.player
 /** The queue is a page inside Now Playing (`PlayerPage.QUEUE`), not a screen of its own. */
 internal enum class PlayerScreen {
     LIBRARY, CAROUSEL, SEARCH, NOW_PLAYING, PLAYLISTS, FAVORITES, RECENT, MOST,
-    OUTPUT, AUDIO_OUTPUT, EQUALIZER, LIBRARY_SETTINGS, APPEARANCE, SETTINGS_TOOLS, DIAGNOSTICS, DECODE, NOTICES
+    OUTPUT, AUDIO_OUTPUT, EQUALIZER, LIBRARY_SETTINGS, APPEARANCE, SETTINGS_TOOLS, DIAGNOSTICS, DECODE, NOTICES, SOURCES, MUSIC_TAGS
 }
 /** Bottom-bar destinations. OUTPUT is labelled Settings. */
 internal val playerTabs = listOf(PlayerScreen.CAROUSEL, PlayerScreen.LIBRARY, PlayerScreen.SEARCH, PlayerScreen.OUTPUT)
@@ -21,8 +21,12 @@ internal data class PlayerPresentation(
     val route: String = "NONE", val sourceQuality: String = "", val error: String? = null, val queueWarning: String? = null,
     val usbGeneration:Long=0, val usbVolume:com.truesample.usbaudio.VolumeRange?=null,
     val signalStages:List<com.evanna.player.playback.SignalStage> = emptyList(),
+    /** The Audio quality sheet's plain-word path; null before the session sends one. */
+    val soundPath:com.evanna.player.playback.SoundPath?=null,
     val sleepLabel:String="",
     val favorite:Boolean?=null,
+    val usbConversionRate: Int? = null,
+    val libraryId: String? = null,
 ) {
     val hasSong get() = id?.startsWith("evanna:local:") == true
 }
@@ -70,6 +74,10 @@ internal fun playbackTime(ms: Long?): String {
     val second = (seconds % 60).toString().padStart(2, '0')
     return if (seconds >= 3600) "${seconds / 3600}:$minute:$second" else "${seconds / 60}:$second"
 }
+
+/** "1 song", "12 songs": the plural noun loses its s for one. */
+internal fun counted(count: Int, plural: String): String =
+    if (count == 1) "1 ${plural.removeSuffix("s")}" else "$count $plural"
 
 internal fun playbackSeekTarget(startId: String?, currentId: String?, requestedMs: Long, durationMs: Long?, canSeek: Boolean): Long? {
     if (startId == null || startId != currentId || !canSeek || durationMs == null || durationMs <= 0) return null

@@ -56,6 +56,39 @@ internal object LyricsProbe {
         } finally { directory.listFiles()?.forEach { it.delete() }; directory.delete() }
     }
 
+    fun choices(instrumentation: Instrumentation): String = kotlinx.coroutines.runBlocking {
+        val app = instrumentation.targetContext
+        check(app.packageName.endsWith(".sourcesqa"))
+        val database = LocalLibrary.database(app)
+        val song = database.page(filter = LibraryFilter(search = "Glass Harbor")).songs.single { it.title == "Glass Harbor" }
+        val place = checkNotNull(database.songPlace(song.id))
+        check(place.name == "Glass Harbor.flac" && "Evanna-baseline" in place.root)
+        val lyrics = EmbeddedLyrics(database)
+        val embeddedLine = "Embedded fixture version"
+        val localLine = "Local fixture version"
+        val fetchedLine = "Fetched fixture version"
+        fun first(selection: LyricsSelection) = selection.lyrics?.lines?.firstOrNull()?.text
+        lyrics.keepFetched(app, song.id, null, "[00:00.00]$fetchedLine\n[00:01.20]The second fetched line")
+        lyrics.choose(app, song.id, null, LyricsSource.AUTOMATIC)
+        val automatic = lyrics.selection(app, song.id, null)
+        check(first(automatic) == embeddedLine)
+        check(automatic.versions[ LyricsSource.LOCAL ]?.lines?.firstOrNull()?.text == localLine)
+        check(automatic.versions[ LyricsSource.FETCHED ]?.lines?.firstOrNull()?.text == fetchedLine)
+
+        lyrics.choose(app, song.id, null, LyricsSource.LOCAL)
+        check(first(EmbeddedLyrics(database).selection(app, song.id, null)) == localLine)
+        lyrics.choose(app, song.id, null, LyricsSource.FETCHED)
+        check(first(EmbeddedLyrics(database).selection(app, song.id, null)) == fetchedLine)
+        lyrics.choose(app, song.id, null, LyricsSource.AUTOMATIC)
+
+        lyrics.keepFetched(app, "first-open", song.uri, "[00:00.00]Direct-open fetched")
+        lyrics.choose(app, "first-open", song.uri, LyricsSource.FETCHED)
+        check(first(EmbeddedLyrics(database).selection(app, "second-open", song.uri)) == "Direct-open fetched")
+        lyrics.choose(app, "second-open", song.uri, LyricsSource.AUTOMATIC)
+        check(first(lyrics.selection(app, song.id, null)) == embeddedLine)
+        "Three library sources resolved independently, preference reloaded from disk, and the direct document kept its own choice across queue IDs."
+    }
+
     /** Replaces any ID3 tag with an ID3v2.4 tag holding one UTF-8 USLT frame (language "eng", empty description). */
     private fun uslt(mp3: ByteArray, text: String): ByteArray {
         fun syncsafe(size: Int) = byteArrayOf((size shr 21 and 127).toByte(), (size shr 14 and 127).toByte(), (size shr 7 and 127).toByte(), (size and 127).toByte())

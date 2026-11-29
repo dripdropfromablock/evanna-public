@@ -20,6 +20,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.evanna.player.LocalLookStyle
+import com.evanna.player.counted
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
 
@@ -32,17 +33,15 @@ internal fun LibraryAlbumCard(group: LibraryGroup, revision: Int, modifier: Modi
     val artwork=remember {LocalLibrary.artwork(context)}
     // The mockup's album card: a 7 dp cover, a 15 sp title and the artist in grey; the year shows on the album page.
     // No side padding, so the grid's 12 dp gap and 16 dp edge are the visible ones.
-    val apple = LocalLookStyle.current.look.apple
-    val cover = if (apple) androidx.compose.foundation.shape.RoundedCornerShape(7.dp) else EvannaDesign.shapes.small
-    val frame = if (apple) Modifier else Modifier.border(1.dp, EvannaDesign.colorScheme.outlineVariant.copy(alpha = 0.55f), cover)
+    val cover = androidx.compose.foundation.shape.RoundedCornerShape(7.dp)
     val clickable = modifier.clip(EvannaDesign.shapes.small).clickable(enabled = enabled, onClick = onOpen)
     val title = group.value ?: "Unknown album"
-    val artist = group.artist ?: "${group.count} songs"
+    val artist = group.artist ?: counted(group.count, "songs")
     if (list) {
         Column {
             Row(clickable.fillMaxWidth().heightIn(min = 60.dp).padding(vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically) {
-                LibraryArtwork(album.key, revision, Modifier.size(48.dp).then(frame), cover) {
+                LibraryArtwork(album.key, revision, Modifier.size(48.dp), cover) {
                     artwork.album(album, ArtworkSize.MEDIUM)
                 }
                 Column(Modifier.weight(1f).padding(start = 12.dp)) {
@@ -55,11 +54,11 @@ internal fun LibraryAlbumCard(group: LibraryGroup, revision: Int, modifier: Modi
             HorizontalDivider(Modifier.padding(start = 60.dp), color = EvannaDesign.colorScheme.outlineVariant.copy(alpha = 0.32f))
         }
     } else Column(clickable.padding(vertical = 4.dp)) {
-        LibraryArtwork(album.key, revision, Modifier.fillMaxWidth().aspectRatio(1f).then(frame), cover) {
+        LibraryArtwork(album.key, revision, Modifier.fillMaxWidth().aspectRatio(1f), cover) {
             artwork.album(album, ArtworkSize.MEDIUM)
         }
         Text(title, style = EvannaDesign.typography.titleSmall.copy(fontSize = 15.sp, lineHeight = 20.sp),
-            fontWeight = if (apple) FontWeight.Medium else FontWeight.SemiBold,
+            fontWeight = FontWeight.Medium,
             maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 7.dp))
         if (!compact) Text(artist, style = EvannaDesign.typography.bodySmall.copy(fontSize = 13.sp, lineHeight = 18.sp),
             color = EvannaDesign.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -96,7 +95,7 @@ internal fun ArtistAlbums(artist:String?,search:String,revision:Int,enabled:Bool
             if(failed) {
                 Text("Albums could not be read. Your library was kept.")
                 TextButton(onClick={retry++},modifier=Modifier.heightIn(min=48.dp)){Text("Retry albums")}
-            }else if(loaded!=offset)LinearProgressIndicator(Modifier.fillMaxWidth())
+            }else if(loaded!=offset)ActivityIndicator(Modifier.fillMaxWidth())
             LazyRow(Modifier.fillMaxWidth(),state=scroll,horizontalArrangement=Arrangement.spacedBy(12.dp)) {
                 items(groups,key={AlbumIdentity(it.value,it.albumArtist).key}) {group ->
                     LibraryAlbumCard(group,revision,Modifier.width(156.dp),enabled){onOpen(group)}

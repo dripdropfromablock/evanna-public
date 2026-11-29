@@ -29,6 +29,7 @@ class NowPlayingTest {
         assertEquals("ALAC · 44.1 kHz · 16-bit", shortSourceQuality("ALAC · 44100 Hz · 16-bit"))
         assertEquals("FLAC · 48 kHz · 24-bit", shortSourceQuality("FLAC · 48000 Hz · 24-bit"))
         assertEquals("AAC · 22.05 kHz", shortSourceQuality("AAC · 22050 Hz · processed PCM"))
+        assertEquals("FLAC · 96 → 48 kHz · 24-bit", shortSourceQuality("FLAC · 96000 Hz · 24-bit", 48000))
         assertEquals("", shortSourceQuality(""))
     }
 

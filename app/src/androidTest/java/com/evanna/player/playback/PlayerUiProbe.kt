@@ -273,11 +273,11 @@ internal object PlayerUiProbe {
             check(driver.find { it.contentDescription?.toString() == "Hide lyrics" } == null)
             driver.clickDescription("Close lyrics")
             driver.await("The lyrics did not collapse into the preview") { driver.heading("Now Playing") && driver.visible("Lights on in the harbor,") }
+            // The quality badge opens Sound path, a card with a round Close button.
             driver.clickDescription("Audio quality details")
-            driver.await("Audio quality window did not open") {driver.exists("Audio quality") && driver.exists("Source")}
-            driver.click("Advanced")
-            driver.await("Advanced signal path did not show") {driver.exists("Decoder input")}
-            driver.click("Close")
+            driver.await("Sound path did not open") { driver.heading("Sound path") }
+            driver.clickDescription("Close")
+            driver.await("Sound path did not close") { !driver.heading("Sound path") }
             driver.clickDescription("More options");driver.click("Sleep timer");driver.click("15 minutes")
             driver.await("Timer was not set") {owner.sleepTimer.value.mode==SleepMode.MINUTES}
             // The label counts down each second, so a slow device may never draw "15:00"; any "Sleep in m:ss" will do.
@@ -348,17 +348,17 @@ internal object PlayerUiProbe {
             check(runBlocking { owner.seekTo(4_000_000L) })
             driver.await("Preview did not follow a seek across the lyric boundary") { driver.visible("every window hums along") }
             // The current song (First) sits in the header; Second is the one song still to come.
-            driver.await("First upcoming song must have Move up disabled") {
-                driver.find { it.isVisibleToUser && it.contentDescription?.toString() == "Move Second up" }?.isEnabled == false
+            driver.await("First upcoming song must not offer Move up") {
+                driver.hasAction("Second", "Remove") && !driver.hasAction("Second", "Move up")
             }
             check(runBlocking { owner.enqueue(source("Third")) })
-            driver.clickDescription("Move Third up")
+            driver.action("Third", "Move up")
             driver.await("Shuffled queue reorder did not change what plays next") {
                 val queue = owner.queue.value
                 queue.items.getOrNull(queue.navigationIndex(1))?.title == "Third" &&
                     queue.items.map { it.title } == listOf("First", "Second", "Third")
             }
-            driver.clickDescription("Remove Third from queue")
+            driver.action("Third", "Remove")
             driver.await("Queue removal did not settle") { owner.queue.value.items.size == 2 }
             driver.click("Second")
             driver.await("Queue selection did not settle") { owner.queue.value.current?.title == "Second" }
@@ -393,10 +393,10 @@ internal object PlayerUiProbe {
             driver.await("USB button ignored saved step") {owner.snapshot.value.usbVolume?.currentDb == -17f}
             inPlayer { driver.progress("USB hardware volume", 0f) }
             driver.await("USB slider exceeded ceiling") {owner.snapshot.value.usbVolume?.currentDb == -5f}
-            driver.reveal("Max USB volume");driver.progress("Max USB volume",-60f)
+            driver.revealBackward("Max USB volume");driver.progress("Max USB volume",-60f)
             driver.await("Minimum ceiling did not settle") {owner.snapshot.value.usbVolume?.let {it.minDb == it.maxDb && it.currentDb == -60f} == true}
             allowLimitSave=false;driver.progress("Max USB volume",-30f)
-            driver.await("Refused ceiling did not show its saved value") {driver.exists("-60 dB maximum") && !driver.exists("-30 dB maximum")}
+            driver.await("Refused ceiling did not show its saved value") {driver.exists("-60 dB") && !driver.exists("-30 dB")}
             main { session.release() }
             driver.clickDescription("Open Now Playing")
             driver.revealForward("Playback controls disconnected. Reopen Evanna to reconnect.")
@@ -494,7 +494,7 @@ internal object PlayerUiProbe {
                     check(driver.find { it.contentDescription?.toString() == "Hide lyrics" } == null)
                     driver.clickDescription("Close lyrics")
                 }
-                driver.clickDescription("Queue · ${before.items.size} songs")
+                driver.clickDescription("Queue · ${com.evanna.player.counted(before.items.size, "songs")}")
                 driver.await("Queue view did not open") { driver.heading("Queue") }
                 instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
                 driver.await("Back did not return to the full player") { driver.visible("Now Playing") }
@@ -508,10 +508,10 @@ internal object PlayerUiProbe {
                 driver.clickDescription("Open Now Playing")
                 driver.clickVolumeOutput()
                 driver.await("Audio output sheet did not open") { driver.heading("Audio output") }
-                driver.click("Audio Pipeline")
-                driver.await("Audio pipeline did not open") { driver.heading("Audio quality") }
+                driver.click("Sound path")
+                driver.await("Sound path did not open") { driver.heading("Sound path") }
                 driver.click("Close")
-                driver.await("Audio pipeline did not return to the output sheet") { driver.heading("Audio output") }
+                driver.await("Sound path did not return to the output sheet") { driver.heading("Audio output") }
             } else { driver.click("Settings"); driver.click("Audio output and USB") }
             if (!hasSong) driver.await("Output diagnostics not reachable") { driver.visible("Check your DAC") }
             instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
@@ -544,6 +544,10 @@ internal object PlayerUiProbe {
     }
 
     internal class Driver(private val instrumentation: Instrumentation) {
+        fun refreshAccessibility() {
+            if (android.os.Build.VERSION.SDK_INT >= 34) instrumentation.uiAutomation.clearCache()
+        }
+
         fun find(predicate: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo? {
             fun visit(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
                 if (node == null) return null
@@ -584,6 +588,12 @@ internal object PlayerUiProbe {
                 if (visible(text)) true else { scrollList(forward = true); false }
             }
         }
+        /** Swipes back up, for pages where the closed Now Playing sheet's list could take the scroll action. */
+        fun revealBackward(text: String) {
+            await("Settings row not reachable: $text") {
+                if (visible(text)) true else { scrollList(forward = false); false }
+            }
+        }
         fun await(message: String, condition: () -> Boolean) {
             val deadline = SystemClock.elapsedRealtime() + 15000
             do { if (condition()) return; SystemClock.sleep(100) } while (SystemClock.elapsedRealtime() < deadline)
@@ -592,6 +602,20 @@ internal object PlayerUiProbe {
         /** Skips text fields: a search box can hold the same text as the result being clicked. */
         fun click(text: String) = clickWhere(text) { !it.isEditable && it.text?.toString() == text }
         fun clickDescription(text: String) = clickWhere(text) { it.contentDescription?.toString() == text }
+        /** The screen-reader action [label] on the row showing [text], such as a queue row's "Move up". */
+        private fun actionOn(text: String, label: String): Pair<AccessibilityNodeInfo, Int>? {
+            var node = find { it.isVisibleToUser && it.text?.toString() == text }
+            repeat(6) {
+                val owner = node ?: return null
+                owner.actionList.firstOrNull { it.label?.toString() == label }?.let { return owner to it.id }
+                node = owner.parent
+            }
+            return null
+        }
+        fun hasAction(text: String, label: String) = actionOn(text, label) != null
+        fun action(text: String, label: String) = await("Action $label not reachable on $text") {
+            actionOn(text, label)?.let { (node, id) -> node.performAction(id) } == true
+        }
         fun clickVolumeOutput() = clickWhere("volume slider") { node ->
             node.actionList.any { it.label?.toString() == "Open audio output" }
         }
@@ -685,7 +709,6 @@ internal object PlayerUiProbe {
             val gain=usbMusicVolume(VolumeRange(-60f,0f,1f,previous),previous,limitDb=volumeLimitDb) ?: return false
             usbVolume=gain.copy(currentDb=gain.snapDown(db) ?: return false);return true
         }
-        override fun setEqualizer(bands: List<EqBand>, preampDb: Float) = Unit
         override fun plan(source: PcmFormat) = PlaybackPlan(source.sampleRate, source.significantBits, false, true)
         override fun prepareVolume() = true
         override fun start(source: PcmFormat): StreamInfo {

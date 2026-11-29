@@ -5,9 +5,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Favorite
 import com.evanna.player.EvannaDesign
+import com.evanna.player.PlayerIcons
 import com.evanna.player.ui.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -27,7 +26,7 @@ internal fun PersonalSongsScreen(view:PersonalView,onBack:()->Unit,onPlay:(Strin
     val revision=LocalLibrary.scansFinished
     val scope=rememberCoroutineScope()
     var offset by remember(changes,revision){mutableIntStateOf(0)}
-    var songs by remember {mutableStateOf<List<Pair<PersonalSong,LibrarySong?>>>(emptyList())}
+    var songs by remember {mutableStateOf<List<Pair<PersonalSong,PersonalSourceInfo?>>>(emptyList())}
     var loaded by remember {mutableStateOf<Triple<Long,Int,Int>?>(null)}
     val request=Triple(changes,revision,offset)
     var more by remember {mutableStateOf(false)}
@@ -40,7 +39,7 @@ internal fun PersonalSongsScreen(view:PersonalView,onBack:()->Unit,onPlay:(Strin
         try {
             val result=withContext(Dispatchers.IO) {
                 val ids=store.personalPage(view,101,offset)
-                ids.take(100).map {it to LocalLibrary.database(context).song(it.id)} to (ids.size>100)
+                ids.take(100).map {it to personalSourceInfo(context,it.id)} to (ids.size>100)
             }
             songs=if(offset==0)result.first else songs+result.first
             more=result.second;loaded=request;message=null;failed=null
@@ -62,7 +61,7 @@ internal fun PersonalSongsScreen(view:PersonalView,onBack:()->Unit,onPlay:(Strin
             Button(onClick={onPlay(null,false){if(!it)message="No available songs could start. Check output, access and Strict conversion permission."}},enabled=shown.isNotEmpty(),modifier=Modifier.heightIn(min=48.dp)){Text(if(view==PersonalView.FAVORITES)"Play favorites" else "Play list")}
             OutlinedButton(onClick={onPlay(null,true){if(!it)message="This list could not start."}},enabled=shown.isNotEmpty(),modifier=Modifier.heightIn(min=48.dp)){Text(if(view==PersonalView.FAVORITES)"Shuffle favorites" else "Shuffle list")}
         }}
-        if(loaded!=request && failed!=request)item {LinearProgressIndicator(Modifier.fillMaxWidth())}
+        if(loaded!=request && failed!=request)item {ActivityIndicator(Modifier.fillMaxWidth())}
         if(shown.isEmpty() && loaded==request)item {Text(if(view==PersonalView.FAVORITES)"No favorites yet. Use the heart in Now Playing or a song's menu." else "No qualifying plays yet. Listen to songs in your library to build this list.")}
         items(shown,key={it.first.id}) {(personal,song)->Column {
             val id=personal.id
@@ -75,7 +74,7 @@ internal fun PersonalSongsScreen(view:PersonalView,onBack:()->Unit,onPlay:(Strin
                 try {if(!withContext(NonCancellable+Dispatchers.IO){store.setFavorite(id,false)})message="The favorite could not be changed."}
                 finally {removing=null}
             }}},enabled=removing==null,modifier=Modifier.heightIn(min=48.dp).semantics {contentDescription="Remove ${song?.title ?: "unavailable song"} from favorites"}) {
-                Icon(Icons.Filled.Favorite, contentDescription = null, modifier = Modifier.size(16.dp))
+                Icon(PlayerIcons.HeartFill, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(8.dp))
                 Text("Remove favorite")
             }

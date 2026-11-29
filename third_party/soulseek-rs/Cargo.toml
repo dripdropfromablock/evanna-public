@@ -1,0 +1,16 @@
+[package]
+name = "soulseek-rs-lib"
+version = "20.0.0"
+edition = "2024"
+rust-version = "1.91"
+license = "MIT"
+repository = "https://github.com/michel/soulseek-rs"
+description = "Pinned Soulseek protocol implementation for Evanna's Android engine probe"
+
+[lib]
+name = "soulseek_rs"
+path = "src/lib.rs"
+
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.189"
+

@@ -1,0 +1,18 @@
+[package]
+name = "evanna-soulseek"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[lib]
+name = "evanna_soulseek"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+soulseek-rs-lib = { path = "../../third_party/soulseek-rs" }
+jni = "=0.21.1"
+serde_json = "=1.0.145"
+
+[profile.release]
+strip = true

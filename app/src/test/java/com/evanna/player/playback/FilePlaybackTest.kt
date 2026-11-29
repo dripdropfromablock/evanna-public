@@ -52,7 +52,6 @@ class FilePlaybackTest {
         var stops = 0
         var starts = 0
         var closeResult = true
-        override fun setEqualizer(bands: List<EqBand>, preampDb: Float) = Unit
         override fun plan(source: PcmFormat) = PlaybackPlan(source.sampleRate, source.significantBits, false, true)
         override fun prepareVolume() = calibrated
         override fun start(source: PcmFormat): StreamInfo {
@@ -176,6 +175,25 @@ class FilePlaybackTest {
                 assertEquals(1, reader.calls.count { it == "close" })
             } finally { controller.close() }
         }
+    }
+    @Test fun readFailureDrainsPreviouslyAcceptedPcmAndKeepsTheSourceError() = runBlocking {
+        val alac = format.copy(codec = "ALAC")
+        val reader = Reader(alac)
+        val output = Output().apply {
+            afterWrite = { reader.failRead = true }
+            drainAction = { counters = StreamStats(4, 0, 0, false, 4, 4, true); true }
+        }
+        val controller = UsbPlaybackController { output }
+        try {
+            assertTrue(controller.open(7))
+            assertTrue(controller.start(Track(alac) { reader }))
+            val failed = terminal(controller)
+            assertEquals(UsbPlaybackFailure.SOURCE_READ_FAILED, failed.failure)
+            assertEquals(1, output.drains)
+            assertEquals(4L, failed.stats!!.framesCompleted)
+            assertEquals(90L, failed.positionUs)
+            assertEquals((1..8).map { it shl 8 }, output.samples)
+        } finally { controller.close() }
     }
     @Test fun failedDrainPreservesTheActualTransportFailure() = runBlocking {
         for (disconnected in listOf(false, true)) {

@@ -10,16 +10,13 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
-import androidx.compose.material.icons.filled.Check
 import com.evanna.player.ui.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -38,7 +35,7 @@ import kotlin.math.roundToInt
 @Composable
 internal fun AudioOutputSheet(
     state: PlayerPresentation,
-    origin: Offset?,
+    origin: Rect?,
     onAndroid: () -> Unit,
     onUsbVolume: (Int) -> Unit,
     onUsbVolumeSet: (Float, Long) -> Unit,
@@ -47,30 +44,26 @@ internal fun AudioOutputSheet(
     usbOutputs: @Composable () -> Unit,
 ) {
     var showPipeline by rememberSaveable { mutableStateOf(false) }
-    var advanced by rememberSaveable { mutableStateOf(false) }
     val colors = EvannaDesign.colorScheme
-    val rowShape = if (LocalLookStyle.current.look.apple) RoundedCornerShape(14.dp) else EvannaDesign.shapes.small
+    val rowShape = RoundedCornerShape(14.dp)
     val android = state.route == "ANDROID"
+    // A floating card that grows out of the control that opened it ([origin]), like Sound path.
     OutputSheet(
-        origin = origin,
         onDismissRequest = onDismiss,
-        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        shape = RoundedCornerShape(34.dp).continuous(),
         containerColor = colors.surfaceContainer.copy(alpha = 0.74f),
         scrimColor = Color.Black.copy(alpha = 0.56f),
-        dragHandle = {
-            Box(Modifier.padding(vertical = 10.dp).size(32.dp, 4.dp)
-                .background(colors.onSurfaceVariant.copy(alpha = 0.45f), CircleShape))
-        },
+        floating = true,
+        from = origin,
+        dragHandle = { close -> SheetHeader("Audio output", close) },
     ) {
         OutputVolumeKeys(onVolumeKey)
-        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 14.dp, end = 14.dp, bottom = 12.dp),
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text("Audio output", style = EvannaDesign.typography.titleMedium, fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.padding(start = 4.dp, bottom = 6.dp).semantics { heading() })
             OutputRow("This phone", if (android) "Android system output" else "Phone or Bluetooth",
                 PlayerIcons.Phone, selected = android, enabled = state.connected && !android, onClick = onAndroid)
             usbOutputs()
-            Surface(shape = rowShape, color = colors.surfaceContainerHigh.copy(alpha = 0.72f), modifier = Modifier.fillMaxWidth()) {
+            if(state.route!="DLNA")Surface(shape = rowShape, color = colors.surfaceContainerHigh.copy(alpha = 0.72f), modifier = Modifier.fillMaxWidth()) {
                 Box(Modifier.heightIn(min = 56.dp).padding(horizontal = 14.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
                     when {
                         state.route == "DIRECT_USB" -> UsbVolume(state, onUsbVolume, onUsbVolumeSet)
@@ -80,10 +73,11 @@ internal fun AudioOutputSheet(
                 }
             }
             val signal = state.signalStages.firstOrNull { it.brief && it.label == "Output" }?.value
-            OutputRow("Audio Pipeline", signal?.let(::shortSourceQuality) ?: "View audio signal path", PlayerIcons.Pipeline,
+            OutputRow("Sound path", signal?.let(::shortSourceQuality) ?: "Each step from song file to speaker", PlayerIcons.Pipeline,
                 onClick = { showPipeline = true })
         }
-        if (showPipeline) AudioQualityWindow(state, advanced, { advanced = it }, { showPipeline = false })
+        // The output list is right under this sheet, so "Pick another output" just closes it.
+        if (showPipeline) SoundPathSheet(state.soundPath, { showPipeline = false }, { showPipeline = false })
     }
 }
 
@@ -117,16 +111,13 @@ private fun OutputVolumeKeys(onVolumeKey: (KeyEvent) -> Boolean) {
 @Composable
 internal fun OutputRow(title: String, subtitle: String, icon: ImageVector, selected: Boolean = false, enabled: Boolean = true, onClick: () -> Unit) {
     val colors = EvannaDesign.colorScheme
-    val apple = LocalLookStyle.current.look.apple
-    val shape = if (apple) RoundedCornerShape(14.dp) else EvannaDesign.shapes.small
-    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).clip(shape)
+    val shape = RoundedCornerShape(14.dp)
+    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp)
+        .clickable(enabled = enabled, role = Role.Button, onClick = onClick).clip(shape)
         .background((if (selected) colors.surfaceContainerHighest else colors.surfaceContainerHigh).copy(alpha = 0.72f))
-        .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
         .semantics { this.selected = selected }
         .padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.size(36.dp).background(
-            if (selected && !apple) colors.primaryContainer else colors.onSurface.copy(alpha = if (selected) 0.14f else 0.08f),
-            if (apple) CircleShape else EvannaDesign.shapes.extraSmall),
+        Box(Modifier.size(36.dp).background(colors.onSurface.copy(alpha = if (selected) 0.14f else 0.08f), CircleShape),
             contentAlignment = Alignment.Center) {
             Icon(icon, contentDescription = null, modifier = Modifier.size(20.dp))
         }
@@ -134,8 +125,8 @@ internal fun OutputRow(title: String, subtitle: String, icon: ImageVector, selec
             Text(title, style = EvannaDesign.typography.bodyMedium, fontWeight = FontWeight.Medium)
             Text(subtitle, style = EvannaDesign.typography.bodySmall, color = colors.onSurfaceVariant)
         }
-        if (selected) Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(16.dp))
-        else if (enabled) Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null,
+        if (selected) Icon(PlayerIcons.Check, contentDescription = null, modifier = Modifier.size(16.dp), tint = colors.primary)
+        else if (enabled) Icon(PlayerIcons.ChevronRight, contentDescription = null,
             modifier = Modifier.size(16.dp), tint = colors.onSurfaceVariant)
     }
 }
@@ -145,7 +136,7 @@ internal val PlayerPresentation.androidVolumeBypassed: Boolean
 
 @Composable
 internal fun AndroidMediaVolume(enabled: Boolean, modifier: Modifier = Modifier, stepButtons: Boolean = false,
-    showLevel: Boolean = true, onOpenOutput: ((Offset?) -> Unit)? = null,
+    showLevel: Boolean = true, onOpenOutput: ((Rect?) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle

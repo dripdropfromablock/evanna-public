@@ -2,6 +2,7 @@
 // Modified for Evanna (2026-11-04): explicit processed flags and clipping counter in the JNI protocol.
 // Modified for Evanna (2026-11-05): crossfeed setter.
 // Modified for Evanna (2026-11-07): equalizer bands carry a channel value; unknown types/channels are skipped.
+// Modified for Evanna (2026-11-13): equalizer setter removed.
 // JNI glue for com.truesample.usbaudio.NativeBridge.
 #include <jni.h>
 
@@ -87,7 +88,7 @@ JNIEXPORT jintArray JNICALL JNI_FN(nativeStart)(JNIEnv* env, jobject, jlong h, j
                             info.resampled ? 1 : 0, info.processed ? 1 : 0});
 }
 
-JNIEXPORT jint JNICALL JNI_FN(nativeWrite)(JNIEnv* env, jobject, jlong h, jobject buffer, jint frames) {
+static jint writePcm(JNIEnv* env, jlong h, jobject buffer, jint frames, bool floating) {
     if (!h || !buffer || frames < 0) {
         throwUsbAudio(env, "Invalid write handle, buffer or frame count");
         return -1;
@@ -101,19 +102,28 @@ JNIEXPORT jint JNICALL JNI_FN(nativeWrite)(JNIEnv* env, jobject, jlong h, jobjec
     auto* output = streamer(h);
     const uint32_t channels = output->writeChannels();
     if (channels == 0) return -1;
-    auto* pcm = static_cast<const int32_t*>(env->GetDirectBufferAddress(buffer));
-    if (const char* error = uac::validatePcmWrite(pcm, capacity, frames, channels)) {
+    const void* pcm = env->GetDirectBufferAddress(buffer);
+    if (const char* error = uac::validatePcmWrite(pcm, capacity, frames, channels, floating)) {
         throwUsbAudio(env, error);
         return -1;
     }
     try {
-        return jint(output->write(pcm, size_t(frames)));
+        return floating ? jint(output->writeFloating(static_cast<const double*>(pcm), size_t(frames)))
+                        : jint(output->write(static_cast<const int32_t*>(pcm), size_t(frames)));
     } catch (const std::exception& error) {
         throwUsbAudio(env, error.what());
     } catch (...) {
         throwUsbAudio(env, "Native PCM write failed");
     }
     return -1;
+}
+
+JNIEXPORT jint JNICALL JNI_FN(nativeWrite)(JNIEnv* env, jobject, jlong h, jobject buffer, jint frames) {
+    return writePcm(env, h, buffer, frames, false);
+}
+
+JNIEXPORT jint JNICALL JNI_FN(nativeWriteFloating)(JNIEnv* env, jobject, jlong h, jobject buffer, jint frames) {
+    return writePcm(env, h, buffer, frames, true);
 }
 
 JNIEXPORT jboolean JNICALL JNI_FN(nativeDrain)(JNIEnv* env, jobject, jlong h) {
@@ -159,13 +169,15 @@ JNIEXPORT jboolean JNICALL JNI_FN(nativeSetVolume)(JNIEnv*, jobject, jlong h, ji
     return h && streamer(h)->setVolume(value) ? JNI_TRUE : JNI_FALSE;
 }
 
-// Returns submitted, underruns, errors, disconnected, queued, completed, sealed-input, clipped float values.
+// Returns submitted, underruns, errors, disconnected, queued, completed, sealed-input, clipped float values,
+// dropped packets this stream, dropped packets since the DAC was opened.
 JNIEXPORT jlongArray JNICALL JNI_FN(nativeStats)(JNIEnv* env, jobject, jlong h) {
     const UsbStreamer::Stats s = streamer(h)->stats();
-    const jlong values[8] = {jlong(s.framesSent), jlong(s.underruns), jlong(s.transferErrors), s.disconnected ? 1 : 0,
-        jlong(s.framesQueued), jlong(s.framesCompleted), s.inputEnded ? 1 : 0, jlong(s.clippedSamples)};
-    jlongArray array = env->NewLongArray(8);
-    if (array) env->SetLongArrayRegion(array, 0, 8, values);
+    const jlong values[10] = {jlong(s.framesSent), jlong(s.underruns), jlong(s.transferErrors), s.disconnected ? 1 : 0,
+        jlong(s.framesQueued), jlong(s.framesCompleted), s.inputEnded ? 1 : 0, jlong(s.clippedSamples),
+        jlong(s.droppedPackets), jlong(s.droppedSinceOpen)};
+    jlongArray array = env->NewLongArray(10);
+    if (array) env->SetLongArrayRegion(array, 0, 10, values);
     return array;
 }
 
@@ -206,28 +218,6 @@ extern "C" JNIEXPORT jintArray JNICALL JNI_FN(nativeModes)(JNIEnv* env, jobject,
                                jint(m.channels)});
     }
     return toIntArray(env, out);
-}
-
-// bands: flattened (type, frequencyHz, gainDb, q, channels) per band; an empty array turns the EQ off.
-// A band with an unknown type or channel value is skipped.
-extern "C" JNIEXPORT void JNICALL JNI_FN(nativeSetEqualizer)(JNIEnv* env, jobject, jlong h, jfloatArray bands,
-                                                           jfloat preampDb) {
-    const jsize n = env->GetArrayLength(bands);
-    std::vector<float> flat(static_cast<size_t>(n));
-    env->GetFloatArrayRegion(bands, 0, n, flat.data());
-    std::vector<uac::EqBand> list;
-    for (size_t i = 0; i + 4 < flat.size(); i += 5) {
-        const int type = int(flat[i]), channels = int(flat[i + 4]);
-        if (type < 0 || type > 5 || channels < 0 || channels > 2) continue;
-        uac::EqBand b;
-        b.type = static_cast<uac::EqBand::Type>(type);
-        b.frequency = flat[i + 1];
-        b.gainDb = flat[i + 2];
-        b.q = flat[i + 3];
-        b.channels = channels;
-        list.push_back(b);
-    }
-    streamer(h)->setEqualizer(list, preampDb);
 }
 
 // cutHz 0 turns crossfeed off; out-of-range values also leave it off (see uac::Crossfeed).

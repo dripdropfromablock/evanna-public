@@ -23,7 +23,6 @@ class ShuffleRepeatTest {
     private class Output:UsbPlaybackOutput{
         override val description="Synthetic shuffle sink"
         var starts=0
-        override fun setEqualizer(bands:List<EqBand>,preampDb:Float)=Unit
         override fun plan(source:PcmFormat)=PlaybackPlan(48000,source.significantBits,false,true)
         override fun prepareVolume()=true
         override fun start(source:PcmFormat):StreamInfo{starts++;return StreamInfo(48000,source.significantBits,2,DacFormat(1,1,1,2,(source.significantBits+7)/8,source.significantBits,DacFormat.SyncType.SYNC,512,listOf(48000),48000,48000),48000,48000,true,false)}
@@ -121,7 +120,11 @@ class ShuffleRepeatTest {
             assertTrue(owner.setShuffle(true))
             assertEquals(listOf(current, third, fourth, first), owner.queue.value.playOrder)
             assertFalse(owner.moveQueue(third, current))
-            assertFalse(owner.moveQueue(first, third))
+            // A drag can pass several songs: first jumps into third's place, then goes back to the end.
+            assertTrue(owner.moveQueue(first, third))
+            assertEquals(listOf(current, first, third, fourth), owner.queue.value.playOrder)
+            assertTrue(owner.moveQueue(first, fourth))
+            assertEquals(listOf(current, third, fourth, first), owner.queue.value.playOrder)
             assertTrue(owner.moveQueue(fourth, third))
             val shuffled = listOf(current, fourth, third, first)
             assertEquals(shuffled, store.value!!.playOrder)

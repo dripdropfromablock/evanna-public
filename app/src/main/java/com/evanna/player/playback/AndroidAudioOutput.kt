@@ -14,6 +14,8 @@ internal interface AndroidTrackSink {
     val deviceId: Int
     val deviceType: Int
     val routeChanged: Boolean
+    val preferredMixerDeviceId: Int? get() = null
+    fun clearMixerPreference() = Unit
     val playbackHead: Int
     val underruns: Int
     fun play()
@@ -26,6 +28,8 @@ internal interface AndroidTrackSink {
     fun pauseAndFlush()
     fun release()
 }
+
+internal class AndroidOutputRouteChanged : IllegalStateException("Android output device changed")
 
 internal class PlaybackHeadCounter {
     private var previous = 0L
@@ -66,6 +70,7 @@ internal class AndroidAudioOutput(
     private var observedUnderruns = 0L
     private val submitted = AtomicLong()
     private val errors = AtomicLong()
+    private val clippedSamples = AtomicLong()
     private val writing = AtomicBoolean()
     private val floats = FloatArray(4096 * 2)
 
@@ -73,19 +78,28 @@ internal class AndroidAudioOutput(
         check(!closed && !active && !writing.get() && stopComplete)
         require(source.sampleRate in 8000..384000 && source.channels in 1..2)
         sink?.release(); sink = null
-        submitted.set(0); errors.set(0); completed = 0; observedUnderruns = 0
+        // A stopped system-output session can pick the current device on the next start.
+        if (routeLost && !bitPerfect) pinnedDevice = null
+        submitted.set(0); errors.set(0); clippedSamples.set(0); completed = 0; observedUnderruns = 0
         head = PlaybackHeadCounter(); failed = false; routeLost = false; sealed = false; drained = false
-        val current = factory(source, pinnedDevice).also { sink = it; stopComplete = false }
         try {
+            val current = factory(source, pinnedDevice).also { sink = it; stopComplete = false }
             check(current.sampleRate == source.sampleRate && current.channels == source.channels && current.bitPerfect == bitPerfect &&
                 (!bitPerfect || source.strictEligible && current.encodingBits == source.significantBits))
             current.play()
-            check(pinnedDevice == null || pinnedDevice == current.deviceId) { "Select Android output again after a device change" }
+            if ((bitPerfect && current.preferredMixerDeviceId != current.deviceId) ||
+                (pinnedDevice != null && pinnedDevice != current.deviceId)) throw AndroidOutputRouteChanged()
             pinnedDevice = current.deviceId
             active = true
-            check(ready())
+            if (!ready()) {
+                if (routeLost) throw AndroidOutputRouteChanged()
+                error("Android output is not ready")
+            }
             return StartedOutput.Android(AndroidOutputInfo(current.sampleRate, current.channels, current.deviceType,
                 bitPerfect, current.encodingBits.takeIf { bitPerfect }))
+        } catch (failure: AndroidOutputRouteChanged) {
+            routeLost = true
+            throw failure
         } catch (failure: Exception) { failed = true; errors.incrementAndGet(); throw failure }
     }
 
@@ -95,13 +109,27 @@ internal class AndroidAudioOutput(
         return active && !failed && !routeLost && current.ready()
     }
 
-    override fun write(buffer: ByteBuffer, frames: Int): Int = writer {
+    override fun write(buffer: ByteBuffer, frames: Int): Int = writePcm(buffer, frames, floating = false)
+
+    override fun writeFloating(buffer: ByteBuffer, frames: Int): Int = writePcm(buffer, frames, floating = true)
+
+    private fun writePcm(buffer: ByteBuffer, frames: Int, floating: Boolean): Int = writer {
         val current = sink ?: return@writer -1
-        require(frames in 0..4096 && buffer.isDirect && buffer.order() == ByteOrder.LITTLE_ENDIAN &&
-            buffer.position() == 0 && buffer.limit() == buffer.capacity() && buffer.capacity().toLong() >= frames.toLong() * current.channels * 4)
+        val width = if (floating) 8 else 4
+        require((!floating || !bitPerfect) && frames in 0..4096 && buffer.isDirect && buffer.order() == ByteOrder.LITTLE_ENDIAN &&
+            buffer.position() == 0 && buffer.limit() == buffer.capacity() && buffer.capacity().toLong() >= frames.toLong() * current.channels * width)
         if (sealed || !ready()) return@writer -1
         val samples = frames * current.channels
-        if (!bitPerfect) repeat(samples) { floats[it] = (buffer.getInt(it * 4).toDouble() / 2147483648.0).toFloat() }
+        if (floating) {
+            var clipped = 0L
+            repeat(samples) { index ->
+                val sample = buffer.getDouble(index * 8)
+                if (!sample.isFinite()) return@writer failWrite()
+                if (sample < -1.0 || sample > 1.0) clipped++
+                floats[index] = sample.coerceIn(-1.0, 1.0).toFloat()
+            }
+            if (clipped != 0L) clippedSamples.addAndGet(clipped)
+        } else if (!bitPerfect) repeat(samples) { floats[it] = (buffer.getInt(it * 4).toDouble() / 2147483648.0).toFloat() }
         val deadline = clockNanos() + 1_500_000_000L
         var offset = 0
         while (offset < samples) {
@@ -138,7 +166,7 @@ internal class AndroidAudioOutput(
         if (current != null && active) try { capture(current) } catch (_: Exception) { failWrite() }
         if (current?.routeChanged == true) routeLost = true
         return synchronized(progress) { StreamStats(submitted.get(), observedUnderruns, errors.get(), routeLost,
-            submitted.get(), completed, sealed) }
+            submitted.get(), completed, sealed, clippedSamples = clippedSamples.get()) }
     }
 
     @Synchronized override fun stop(): Boolean {
@@ -146,7 +174,11 @@ internal class AndroidAudioOutput(
         if (stopComplete) return true
         return try {
             sink?.let {
-                it.pauseAndFlush()
+                try {
+                    it.pauseAndFlush()
+                } finally {
+                    if (bitPerfect) it.clearMixerPreference()
+                }
                 // Invalid progress cannot undo successful shutdown; retain the last valid position.
                 try { capture(it) } catch (_: Exception) { failed = true; errors.incrementAndGet() }
             }

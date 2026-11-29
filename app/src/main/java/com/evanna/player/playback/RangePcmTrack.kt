@@ -21,6 +21,8 @@ internal class RangePcmTrack(private val file: PcmTrack, private val start: Long
             return object : PcmReader {
                 private var position = start
                 override val format = this@RangePcmTrack.format
+                override val floating get() = reader.floating
+                override val decoderClippedSamples get() = reader.decoderClippedSamples
                 override fun read(target: ByteBuffer, maxFrames: Int): Int {
                     val left = end?.minus(position) ?: Long.MAX_VALUE
                     if (left <= 0) return 0

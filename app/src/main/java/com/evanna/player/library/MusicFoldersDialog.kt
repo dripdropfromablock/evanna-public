@@ -5,9 +5,7 @@ import android.os.storage.StorageManager
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.Refresh
+import com.evanna.player.PlayerIcons
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -49,7 +47,7 @@ internal fun MusicFoldersDialog(onDismiss: () -> Unit) {
             LazyColumn(Modifier.fillMaxWidth().heightIn(max = 360.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 when {
                     loadFailed -> item { Text("Couldn't load music folders.") }
-                    roots == null -> item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+                    roots == null -> item { ActivityIndicator(Modifier.fillMaxWidth()) }
                     roots.orEmpty().isEmpty() -> item { Text("Add a folder from your phone or SD card.") }
                 }
                 items(roots.orEmpty(), key = { it.uri }) { root ->
@@ -115,13 +113,13 @@ internal fun FolderSourceActions(root: LibraryRoot, enabled: Boolean, onSubfolde
     val context = LocalContext.current
     var menu by remember(root.uri) { mutableStateOf(false) }
     IconButton(onClick = { LocalLibrary.scan(context, Uri.parse(root.uri)) }, enabled = enabled) {
-        Icon(Icons.Filled.Refresh, "Rescan ${root.name}")
+        Icon(PlayerIcons.Refresh, "Rescan ${root.name}")
     }
     Box {
-        IconButton(onClick = { menu = true }, enabled = enabled) { Icon(Icons.Filled.MoreVert, "Manage ${root.name}") }
+        IconButton(onClick = { menu = true }, enabled = enabled) { Icon(PlayerIcons.More, "Manage ${root.name}") }
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
             DropdownMenuItem(text = { Text("Manage subfolders") }, onClick = { menu = false; onSubfolders() })
-            DropdownMenuItem(text = { Text("Remove folder") }, onClick = { menu = false; onRemove() })
+            DropdownMenuItem(text = { Text("Remove folder") }, onClick = { menu = false; onRemove() }, destructive = true)
         }
     }
 }
@@ -138,5 +136,6 @@ internal fun RemoveMusicFolderDialog(root: LibraryRoot, busy: Boolean, onDismiss
                 modifier = Modifier.heightIn(min = 48.dp)) { Text("Remove folder") }
         },
         dismissButton = { TextButton(onClick = onDismiss, modifier = Modifier.heightIn(min = 48.dp)) { Text("Cancel") } },
+        destructive = true,
     )
 }

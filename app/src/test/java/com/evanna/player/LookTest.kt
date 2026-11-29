@@ -4,10 +4,18 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.toArgb
 import com.evanna.player.ui.MENU_SURFACE_ALPHA
+import com.evanna.player.ui.SHEET_FROST_TINT
 import org.junit.Assert.*
 import org.junit.Test
 
 class LookTest {
+    @Test fun onlyDarkAndLightAreLeftAndTheOldEvannaLookOpensAsDark() {
+        assertEquals(listOf("Dark", "Light"), EvannaLook.entries.map { it.label })
+        assertEquals(EvannaLook.APPLE_DARK, storedLook(null))
+        assertEquals(EvannaLook.APPLE_DARK, storedLook("EVANNA"))  // saved before Evanna dark was removed
+        assertEquals(EvannaLook.APPLE_LIGHT, storedLook("APPLE_LIGHT"))
+        assertEquals(EvannaLook.APPLE_DARK, storedLook("APPLE_DARK"))
+    }
     @Test fun animationSpeedDefaultsToMediumAndRespectsAndroidMotionScale() {
         assertEquals(AnimationSpeed.MEDIUM, storedAnimationSpeed(null))
         assertEquals(AnimationSpeed.MEDIUM, storedAnimationSpeed("unknown"))
@@ -48,13 +56,13 @@ class LookTest {
 
     @Test fun artworkChangesBothTheAccentAndSurfacesInEveryLook() {
         for (look in EvannaLook.entries) {
-            val warm = look.colors.withArtwork(Color(0xFFCB5525), look.dark, look.apple)
-            val cool = look.colors.withArtwork(Color(0xFF1550AD), look.dark, look.apple)
+            val warm = look.colors.withArtwork(Color(0xFFCB5525), look.dark)
+            val cool = look.colors.withArtwork(Color(0xFF1550AD), look.dark)
             assertTrue(warm.primary.red > warm.primary.blue)
             assertTrue(cool.primary.blue > cool.primary.red)
             assertNotEquals(warm.surfaceContainer, cool.surfaceContainer)
             assertEquals(look.colors.background, cool.background)
-            assertEquals(look.colors, look.colors.withArtwork(null, look.dark, look.apple))
+            assertEquals(look.colors, look.colors.withArtwork(null, look.dark))
         }
     }
 
@@ -65,18 +73,20 @@ class LookTest {
         for (look in EvannaLook.entries) {
             assertTextContrast(look, look.colors)
             for (seed in seeds) {
-                val colors = look.colors.withArtwork(seed, look.dark, look.apple)
+                val colors = look.colors.withArtwork(seed, look.dark)
                 assertTextContrast(look, colors)
                 val artwork = if (look.dark) Color.White else Color.Black
                 val menu = colors.surfaceContainerHigh.copy(alpha = MENU_SURFACE_ALPHA).compositeOver(artwork)
                 assertTrue("$look $seed muted menu text over artwork",
                     contrastRatio(colors.onSurfaceVariant.toArgb(), menu.toArgb()) >= 4.5)
-                val player = playerColorScheme(look, seed)
+                val player = playerColorScheme(seed)
                 val backdrop = Color(0xFF4B4B4B)
                 val playerMenu = player.surfaceContainerHigh.copy(alpha = MENU_SURFACE_ALPHA).compositeOver(backdrop)
                 val outputSheet = player.surfaceContainer.copy(alpha = 0.74f).compositeOver(backdrop)
                 val selectedOutput = player.surfaceContainerHighest.copy(alpha = 0.72f).compositeOver(outputSheet)
-                for (surface in listOf(playerMenu, selectedOutput, player.surfaceContainerHigh)) {
+                // A frosted sheet: its thinner tint over the blurred still of the player.
+                val frostedSheet = player.surfaceContainer.copy(alpha = SHEET_FROST_TINT).compositeOver(backdrop)
+                for (surface in listOf(playerMenu, selectedOutput, player.surfaceContainerHigh, frostedSheet)) {
                     assertTrue("$look $seed overlay text over $surface",
                         contrastRatio(player.onSurfaceVariant.toArgb(), surface.toArgb()) >= 4.5)
                 }
@@ -89,9 +99,9 @@ class LookTest {
     @Test fun playerOverlaysShowMoreArtworkColorThanTheRestOfTheApp() {
         val seed = Color(0xFF18AA50)
         for (look in EvannaLook.entries) {
-            val player = playerColorScheme(look, seed)
-            val neutral = playerColorScheme(look, null)
-            val regular = neutral.withArtwork(seed, dark = true, filledChips = look.apple)
+            val player = playerColorScheme(seed)
+            val neutral = playerColorScheme(null)
+            val regular = neutral.withArtwork(seed, dark = true)
             for ((surface, regularSurface) in listOf(
                 player.surfaceContainer to regular.surfaceContainer,
                 player.surfaceContainerHigh to regular.surfaceContainerHigh,
@@ -130,8 +140,8 @@ class LookTest {
             assertEquals(look.name, look.dark, relativeLuminance(look.colors.background.toArgb()) < 0.2)
         assertEquals(Color.Black, EvannaLook.APPLE_DARK.colors.background)
     }
-    @Test fun unknownOrMissingStoredLooksFallBackToEvanna() {
+    @Test fun unknownOrMissingStoredLooksFallBackToDark() {
         assertEquals(EvannaLook.APPLE_LIGHT, storedLook("APPLE_LIGHT"))
-        for (value in listOf(null, "", "apple_light", 3)) assertEquals(EvannaLook.EVANNA, storedLook(value))
+        for (value in listOf(null, "", "apple_light", 3)) assertEquals(EvannaLook.APPLE_DARK, storedLook(value))
     }
 }

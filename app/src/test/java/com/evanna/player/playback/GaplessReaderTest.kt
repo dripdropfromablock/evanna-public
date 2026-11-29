@@ -74,6 +74,58 @@ class GaplessReaderTest {
             assertEquals(3L,reader.completed(4).startFrame)
         }finally{reader.close()}
     }
+    @Test fun aReadyNetworkSuccessorIsUsedButLateOneNeverBlocksEof() {
+        val items = listOf(QueueItem("one", "one", null, null, null), QueueItem("two", "two", null, null, null))
+        for (late in listOf(false, true)) {
+            val first = track("first", listOf(1, 2))
+            val preparing = CountDownLatch(1)
+            val ready = CountDownLatch(1)
+            val closed = CountDownLatch(1)
+            val scopeBox = AtomicReference<com.evanna.player.network.CancelScope>()
+            val state = GaplessQueue(PlaybackQueue(items, 0), emptyMap(), networkSources = mapOf("two" to { cancel ->
+                scopeBox.set(cancel)
+                preparing.countDown()
+                if (late) {
+                    val cancelSignal = CountDownLatch(1)
+                    cancel.watch { cancelSignal.countDown() }
+                    check(cancelSignal.await(4, TimeUnit.SECONDS))
+                }
+                val successor = track("second", listOf(3))
+                object : PcmTrack by successor {
+                    override fun open(cancel: com.evanna.player.network.CancelScope): PcmReader {
+                        val input = successor.open()
+                        return object : PcmReader by input {
+                            override fun read(target: ByteBuffer, maxFrames: Int): Int =
+                                input.read(target, maxFrames).also { ready.countDown() }
+                        }
+                    }
+                    override fun closeForRestore() { closed.countDown() }
+                }
+            }))
+            val reader = GaplessReader("one", first, first.open(), { state }, { true }, { true })
+            try {
+                val pcm = ByteBuffer.allocateDirect(16).order(ByteOrder.LITTLE_ENDIAN)
+                assertEquals(2, reader.read(pcm, 2))
+                assertEquals(listOf(1, 2), listOf(pcm.getInt(0), pcm.getInt(8)))
+                assertTrue(preparing.await(1, TimeUnit.SECONDS))
+                if (late) {
+                    val before = System.nanoTime()
+                    assertEquals(0, reader.read(pcm, 2))
+                    assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - before) < 1000)
+                    assertTrue(scopeBox.get().cancelled)
+                } else {
+                    assertTrue(ready.await(1, TimeUnit.SECONDS))
+                    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1)
+                    while (!reader.successorPrepared && System.nanoTime() < deadline) Thread.sleep(1)
+                    assertTrue(reader.successorPrepared)
+                    assertEquals(1, reader.read(pcm, 2))
+                    assertEquals(3, pcm.getInt(0))
+                }
+            } finally { reader.close() }
+            assertTrue(closed.await(1, TimeUnit.SECONDS))
+        }
+    }
+
     @Test fun changedFormatAndLostFocusDoNotConsumeNextTrack() {
         val first=track("first",listOf(1))
         val items=listOf(QueueItem("one","one",null,null,null),QueueItem("two","two",null,null,null))

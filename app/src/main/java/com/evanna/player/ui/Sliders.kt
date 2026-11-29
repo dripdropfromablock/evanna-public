@@ -13,6 +13,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.progressSemantics
 import androidx.compose.foundation.shape.CircleShape
@@ -20,7 +21,11 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.pointer.pointerInput
@@ -41,8 +46,11 @@ import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.evanna.player.EvannaDesign
+import com.evanna.player.LocalLookStyle
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 internal class SliderPosition(val value: Float, val valueRange: ClosedFloatingPointRange<Float>) {
     val fraction: Float get() = if (valueRange.endInclusive > valueRange.start)
@@ -54,9 +62,13 @@ internal fun Slider(value: Float, onValueChange: (Float) -> Unit, modifier: Modi
     valueRange: ClosedFloatingPointRange<Float> = 0f..1f, onValueChangeFinished: (() -> Unit)? = null,
     interactionSource: MutableInteractionSource = remember { MutableInteractionSource() },
     thumb: (@Composable (SliderPosition) -> Unit)? = null, track: (@Composable (SliderPosition) -> Unit)? = null,
-    onOpenOutput: ((Offset?) -> Unit)? = null,
+    onOpenOutput: ((Rect?) -> Unit)? = null,
 ) {
     val colors = EvannaDesign.colorScheme
+    val dark = LocalLookStyle.current.look.dark
+    val empty = AppleColors.strongFill(dark)
+    val glass = glassLiftOn()
+    val lift = rememberLift(interactionSource)
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val change by rememberUpdatedState(onValueChange)
     val finish by rememberUpdatedState(onValueChangeFinished)
@@ -67,10 +79,7 @@ internal fun Slider(value: Float, onValueChange: (Float) -> Unit, modifier: Modi
     val position = SliderPosition(value.coerceIn(valueRange), valueRange)
     var coordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
     fun showOutput() {
-        val origin = coordinates?.takeIf { it.isAttached }?.let {
-            it.localToScreen(Offset(it.size.width / 2f, it.size.height / 2f))
-        }?.takeIf { it.isFinite }
-        openOutput?.invoke(origin)
+        openOutput?.invoke(coordinates?.screenBox())
     }
     var thumbWidth by remember { mutableIntStateOf(0) }
     fun commit(value: Float) {
@@ -87,6 +96,8 @@ internal fun Slider(value: Float, onValueChange: (Float) -> Unit, modifier: Modi
             // The tap detector consumes down, but a horizontal drag can still take over at touch slop.
             val down = awaitFirstDown(requireUnconsumed = !hasOutputAction)
             var drag: DragInteraction.Start? = null
+            // A press from the first touch, so the bar thickens and the knob lifts before the finger moves.
+            val press = PressInteraction.Press(down.position).also { interactionSource.tryEmit(it) }
             try {
                 while (true) {
                     val touch = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
@@ -112,6 +123,7 @@ internal fun Slider(value: Float, onValueChange: (Float) -> Unit, modifier: Modi
                 }
             } finally {
                 drag?.let { interactionSource.tryEmit(DragInteraction.Cancel(it)) }
+                interactionSource.tryEmit(PressInteraction.Release(press))
             }
         }
     }
@@ -124,16 +136,20 @@ internal fun Slider(value: Float, onValueChange: (Float) -> Unit, modifier: Modi
     }
     Layout(content = {
         Box(Modifier.graphicsLayer { scaleX = if (rtl) -1f else 1f }) {
-            if (track != null) track(position) else Canvas(Modifier.fillMaxWidth().height(5.dp)) {
+            // iOS 26: a 6 dp track filled with the accent, under a white oval knob with a soft shadow.
+            if (track != null) track(position) else Canvas(Modifier.fillMaxWidth().height(6.dp)) {
                 val rounding = CornerRadius(size.height / 2f)
-                drawRoundRect(colors.surfaceContainerHighest, cornerRadius = rounding)
-                drawRoundRect(if (active) colors.primary else colors.onSurfaceVariant, size = Size(size.width * position.fraction, size.height), cornerRadius = rounding)
+                drawRoundRect(empty, cornerRadius = rounding)
+                drawRoundRect(if (active) colors.primary else colors.onSurfaceVariant,
+                    size = Size(size.width * position.fraction, size.height), cornerRadius = rounding)
             }
         }
         Box(Modifier.onSizeChanged { thumbWidth = it.width }) {
-            if (thumb != null) thumb(position) else Box(Modifier.size(16.dp).background(if (active) colors.primary else colors.onSurfaceVariant, CircleShape))
+            if (thumb != null) thumb(position) else GlassThumb(lift, glass && active, dark)
         }
     }, modifier = modifier.fillMaxWidth().heightIn(min = 48.dp)
+        // A disabled default slider fades as one piece, as iOS does, so the track never shows through the knob.
+        .then(if (!active && thumb == null && track == null) Modifier.graphicsLayer { alpha = 0.5f } else Modifier)
         .then(if (hasOutputAction) Modifier.onGloballyPositioned { coordinates = it } else Modifier)
         .then(dragGestures).then(tapGestures).semantics {
         if (active || !hasOutputAction) progressBarRangeInfo = ProgressBarRangeInfo(position.value, valueRange)
@@ -176,16 +192,27 @@ internal fun Slider(value: Float, onValueChange: (Float) -> Unit, modifier: Modi
     }
 }
 
+/**
+ * iOS's activity indicator for work of unknown length: eight gray spokes, the brightest stepping round once every
+ * 0.8 s and the ones behind it fading. It sits in the middle of the room it is given.
+ */
 @Composable
-internal fun LinearProgressIndicator(modifier: Modifier = Modifier) {
-    val colors = EvannaDesign.colorScheme
-    val movement = rememberInfiniteTransition(label = "loading")
-    val fraction by movement.animateFloat(-0.3f, 1f, infiniteRepeatable(tween(1100, easing = LinearEasing)), label = "loading segment")
-    Canvas(modifier.height(4.dp).progressSemantics()) {
-        val radius = CornerRadius(size.height / 2f)
-        drawRoundRect(colors.surfaceContainerHighest, cornerRadius = radius)
-        val start = fraction.coerceAtLeast(0f) * size.width
-        val end = (fraction + 0.3f).coerceIn(0f, 1f) * size.width
-        drawRoundRect(colors.primary, topLeft = Offset(start, 0f), size = Size(end - start, size.height), cornerRadius = radius)
+internal fun ActivityIndicator(modifier: Modifier = Modifier) {
+    val ink = EvannaDesign.colorScheme.onSurfaceVariant
+    val turn = rememberInfiniteTransition(label = "loading")
+    val step by turn.animateFloat(0f, SPOKES.toFloat(), infiniteRepeatable(tween(800, easing = LinearEasing)), label = "spinner step")
+    Box(modifier.heightIn(min = 32.dp).progressSemantics(), contentAlignment = androidx.compose.ui.Alignment.Center) {
+        Canvas(Modifier.size(20.dp)) {
+            val lead = step.toInt() % SPOKES
+            val middle = Offset(size.width / 2f, size.height / 2f)
+            for (spoke in 0 until SPOKES) {
+                val angle = Math.toRadians(spoke * 360.0 / SPOKES - 90.0)
+                val way = Offset(cos(angle).toFloat(), sin(angle).toFloat())
+                val behind = Math.floorMod(lead - spoke, SPOKES)
+                drawLine(ink.copy(alpha = 1f - behind * 0.1f), middle + way * (size.width * 0.24f), middle + way * (size.width * 0.46f),
+                    strokeWidth = size.width * 0.11f, cap = StrokeCap.Round)
+            }
+        }
     }
 }
+private const val SPOKES = 8

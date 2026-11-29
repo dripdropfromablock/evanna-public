@@ -6,6 +6,11 @@ activity = "1.10.1"
 junit = "4.13.2"
 coroutines = "1.10.2"
 media3 = "1.9.4"
+okhttp = "5.4.0"
+smbj = "0.15.0"
+webkit = "1.16.0"
+jsoup = "1.24.1"
+desugar = "2.1.5"
 
 [libraries]
 androidx-activity-compose = { module = "androidx.activity:activity-compose", version.ref = "activity" }
@@ -13,8 +18,13 @@ androidx-compose-bom = { module = "androidx.compose:compose-bom", version.ref = 
 androidx-compose-foundation = { module = "androidx.compose.foundation:foundation" }
 androidx-compose-icons = { module = "androidx.compose.material:material-icons-core" }
 junit = { module = "junit:junit", version.ref = "junit" }
+jsoup = { module = "org.jsoup:jsoup", version.ref = "jsoup" }
+desugar-nio = { module = "com.android.tools:desugar_jdk_libs_nio", version.ref = "desugar" }
 kotlinx-coroutines-android = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-android", version.ref = "coroutines" }
 androidx-media3-session = { module = "androidx.media3:media3-session", version.ref = "media3" }
+androidx-webkit = { module = "androidx.webkit:webkit", version.ref = "webkit" }
+okhttp = { module = "com.squareup.okhttp3:okhttp", version.ref = "okhttp" }
+smbj = { module = "com.hierynomus:smbj", version.ref = "smbj" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

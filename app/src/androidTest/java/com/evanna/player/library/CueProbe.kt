@@ -26,7 +26,9 @@ internal object CueProbe {
             ParcelFileDescriptor.open(audio, ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
                 val metadata = NativeDecoder.inspect(descriptor.fd, CancellationSignal())
                 NativeDecoder.open(descriptor.fd).use { decoder ->
-                    check(metadata == decoder.info.copy(gaplessEligible = false, loudnessTags = com.evanna.player.loudness.LoudnessTags()))
+                    check(metadata.expectedFrames == null && decoder.info.expectedFrames == 132_300L)
+                    check(metadata == decoder.info.copy(gaplessEligible = false,
+                        loudnessTags = com.evanna.player.loudness.LoudnessTags(), expectedFrames = null))
                 }
                 val cancelled = CancellationSignal().apply { cancel() }
                 check(runCatching { NativeDecoder.inspect(descriptor.fd, cancelled) }.exceptionOrNull() is java.io.IOException)

@@ -2,6 +2,7 @@
 // Modified for Evanna (2026-11-04): separate processing evidence and clipped-float statistics.
 // Modified for Evanna (2026-11-05): validated stereo crossfeed setter.
 // Modified for Evanna (2026-11-07): per-band equalizer channels.
+// Modified for Evanna (2026-11-13): equalizer removed; the app processes PCM before write().
 package com.truesample.usbaudio
 
 import android.hardware.usb.UsbConstants
@@ -68,18 +69,6 @@ data class PlaybackPlan(
     val processed:Boolean=false,
 )
 
-/**
- * One equalizer filter. Frequencies in Hz, gain in dB; [q] sets the width (higher is narrower).
- * [channels]: 0 both, 1 left only, 2 right only.
- */
-data class EqBand(val type: Type, val frequencyHz: Float, val gainDb: Float, val q: Float, val channels: Int = 0) {
-    /**
-     * The native order. LOW_PASS, HIGH_PASS and BAND_PASS boost or cut a range: their output, scaled by
-     * 10^(dB/20) - 1, is added to the dry signal before the other types run as a chain.
-     */
-    enum class Type { PEAK, LOW_SHELF, HIGH_SHELF, LOW_PASS, HIGH_PASS, BAND_PASS }
-}
-
 /** libsamplerate sinc converter used when the DAC lacks the source rate. */
 enum class ResampleQuality { BEST, MEDIUM, FAST }
 
@@ -88,7 +77,9 @@ data class VolumeRange(val minDb: Float, val maxDb: Float, val stepDb: Float, va
 /** Output-frame counters are concurrent snapshots, not a DAC presentation clock. */
 data class StreamStats(val framesSent: Long, val underruns: Long, val transferErrors: Long, val disconnected: Boolean,
     val framesQueued: Long = 0, val framesCompleted: Long = 0, val inputEnded: Boolean = false,
-    val clippedSamples: Long = 0)
+    val clippedSamples: Long = 0,
+    /** USB packets the phone failed to send: this song, and since the DAC was opened. Playback carries on past them. */
+    val droppedPackets: Long = 0, val droppedSinceOpen: Long = 0)
 
 /**
  * Plays PCM on a USB Audio Class DAC directly over USB, bypassing Android's
@@ -198,6 +189,12 @@ class UsbAudioOutput private constructor(
         return lock.withWriter({ checkOpen(); handle }) { NativeBridge.nativeWrite(it, pcm, frames) }
     }
 
+    /** Queues processed float64 LE PCM under the same buffer contract as [write]. */
+    fun writeFloating(pcm: ByteBuffer, frames: Int): Int {
+        validatePcmBuffer(pcm, frames)
+        return lock.withWriter({ checkOpen(); handle }) { NativeBridge.nativeWriteFloating(it, pcm, frames) }
+    }
+
     /** Seals this stream and verifies queued PCM USB completions within 1500 ms, including SRC tail.
      * False means stopped/failed/unverified/timed out. Restart before further writes; this is not acoustic timing. */
     fun drain(): Boolean = lock.withWriter({ checkOpen(); handle }) { NativeBridge.nativeDrain(it) }
@@ -218,27 +215,9 @@ class UsbAudioOutput private constructor(
     }
 
     /**
-     * Applies an equalizer after any resampling (an empty [bands] list with 0 dB preamp turns it off).
-     * Takes effect within ~10 ms, mid-song included. While it is on, audio is processed, so playback
-     * is not bit-perfect. Settings persist across [start] calls until changed.
-     */
-    fun setEqualizer(bands: List<EqBand>, preampDb: Float) = synchronized(lock) {
-        checkOpen()
-        val flat = FloatArray(bands.size * 5)
-        bands.forEachIndexed { i, b ->
-            flat[i * 5] = b.type.ordinal.toFloat()
-            flat[i * 5 + 1] = b.frequencyHz
-            flat[i * 5 + 2] = b.gainDb
-            flat[i * 5 + 3] = b.q
-            flat[i * 5 + 4] = b.channels.toFloat()
-        }
-        NativeBridge.nativeSetEqualizer(handle, flat, preampDb)
-    }
-
-    /**
-     * Stereo crossfeed after the equalizer: bs2b lowpass cut 300-2000 Hz and feed level 1-15 dB
+     * Stereo crossfeed after any resampling: bs2b lowpass cut 300-2000 Hz and feed level 1-15 dB
      * (a higher level crosses less sound). [cutHz] 0 turns it off. Mono and multichannel streams
-     * bypass it. Same timing and processing status rules as [setEqualizer].
+     * bypass it. Takes effect within ~10 ms, mid-song included; while it is on, playback is not bit-perfect.
      */
     fun setCrossfeed(cutHz: Int, feedDb: Float) = synchronized(lock) {
         require(cutHz == 0 || (cutHz in 300..2000 && feedDb.isFinite() && feedDb in 1f..15f)) { "Invalid crossfeed setting" }
@@ -260,8 +239,8 @@ class UsbAudioOutput private constructor(
     fun stats(): StreamStats = synchronized(lock) {
         checkOpen()
         val s = NativeBridge.nativeStats(handle)
-        check(s.size == 8) { "Invalid USB statistics" }
-        StreamStats(s[0], s[1], s[2], s[3] != 0L, s[4], s[5], s[6] != 0L, s[7])
+        check(s.size == 10) { "Invalid USB statistics" }
+        StreamStats(s[0], s[1], s[2], s[3] != 0L, s[4], s[5], s[6] != 0L, s[7], s[8], s[9])
     }
 
     /** Releases the DAC; failed cancellation or volume restoration throws and retains ownership for retry. */

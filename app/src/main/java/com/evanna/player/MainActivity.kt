@@ -20,19 +20,19 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings as AndroidSettings
-import android.widget.Toast
 import android.view.KeyEvent
+import android.view.accessibility.AccessibilityManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
-import androidx.activity.SystemBarStyle
-import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -40,12 +40,6 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Clear
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Settings
 import com.evanna.player.ui.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -53,7 +47,12 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -79,6 +78,14 @@ import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionResult
 import androidx.media3.session.SessionToken
 import com.evanna.player.playback.PlaybackService
+import com.evanna.player.playback.SearchQueueAction
+import com.evanna.player.sources.SourceCatalog
+import com.evanna.player.webmusic.MusicSearchScreen
+import com.evanna.player.webmusic.FOCUSED_PEER_DOWNLOAD
+import com.evanna.player.webmusic.OPEN_ACTIVE_DOWNLOADS
+import com.evanna.player.webmusic.PeerSource
+import com.evanna.player.webmusic.SearchTrack
+import androidx.lifecycle.lifecycleScope
 import com.evanna.player.playback.EvannaPlayer
 import com.evanna.player.playback.UsbPlaybackPolicy
 import com.evanna.player.playback.USB_START_VOLUME_DEFAULT_DB
@@ -95,16 +102,43 @@ import com.evanna.player.diagnostics.CrashRecorder
 import com.evanna.player.diagnostics.CrashReportsScreen
 import com.evanna.player.diagnostics.DiagnosticEvent
 import com.evanna.player.decoder.LocalDecodeScreen
+import com.evanna.player.library.AlbumIdentity
 import com.evanna.player.library.LibraryScreen
+import com.evanna.player.metadata.TagEditTarget
 import com.evanna.player.library.MusicFoldersDialog
 import com.evanna.player.library.ArtworkSize
 import com.evanna.player.library.LocalLibrary
-import com.evanna.player.library.Lyrics
+import com.evanna.player.library.FoundLyrics
+import com.evanna.player.library.LrcLib
+import com.evanna.player.library.LyricsSelection
+import com.evanna.player.library.LyricsSource
+import com.evanna.player.library.LyricsVersions
+import com.evanna.player.library.LyricsPlace
+import com.evanna.player.library.LyricsQuery
+import com.evanna.player.library.LyricsLookup
+import com.evanna.player.library.lrcLibClient
 import com.evanna.player.library.musicNote
 import com.evanna.player.usb.UsbPermissionSession
 import com.evanna.player.usb.DacIdentity
 import com.evanna.player.usb.DacConnection
 import com.evanna.player.usb.AUTO_CONNECT_DAC_PREFERENCE
+import com.evanna.player.ui.glass.GLASS_PREFERENCE
+import com.evanna.player.ui.glass.GlassContext
+import com.evanna.player.ui.glass.GlassTier
+import com.evanna.player.ui.glass.INCREASE_CONTRAST_PREFERENCE
+import com.evanna.player.ui.glass.LocalGlass
+import com.evanna.player.ui.glass.REDUCE_TRANSPARENCY_PREFERENCE
+import com.evanna.player.ui.glass.backdrop.backdrops.layerBackdrop
+import com.evanna.player.ui.glass.backdrop.backdrops.rememberLayerBackdrop
+import com.evanna.player.ui.glass.floorBrush
+import com.evanna.player.ui.glass.solidFloorBrush
+import com.evanna.player.ui.glass.glassTier
+import com.evanna.player.ui.glass.samplesBackdrop
+import com.evanna.player.ui.glass.samplesDockStill
+import androidx.compose.ui.graphics.drawscope.ContentDrawScope
+import com.evanna.player.usb.KEEP_DIRECT_USB_PREFERENCE
+import com.evanna.player.usb.latestUsbDrops
+import com.evanna.player.usb.suggestAndroidAudio
 import com.evanna.player.usb.LAST_DAC_PREFERENCE
 import com.evanna.player.usb.shouldAutoConnect
 import com.evanna.player.usb.dacIdentity
@@ -114,9 +148,13 @@ import com.evanna.player.usb.preferredDacId
 import com.google.common.util.concurrent.ListenableFuture
 import com.truesample.usbaudio.UsbAudioOutput
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -136,7 +174,22 @@ class MainActivity : ComponentActivity() {
     /** Settings switch: connect and play when a DAC used before is plugged in. */
     private var autoConnectEnabled by mutableStateOf(true)
     /** The saved layout and brightness. The selected song supplies the accent. */
-    private var look by mutableStateOf(EvannaLook.EVANNA)
+    private var look by mutableStateOf(EvannaLook.APPLE_DARK)
+    /** Liquid glass on the floating controls, in the Apple looks; Reduce transparency keeps it frosted and dense. */
+    private var liquidGlass by mutableStateOf(true)
+    private var reduceTransparency by mutableStateOf(false)
+    /** Increase contrast: solid controls with clear edges instead of glass (phase 6). */
+    private var increaseContrast by mutableStateOf(false)
+    /** Now Playing's layout on a phone on its side. */
+    private var sidewaysStyle by mutableStateOf(SidewaysStyle.DETAILS)
+    /** How upright Now Playing shows the cover: in a card, or filling the top of the screen. */
+    private var coverStyle by mutableStateOf(CoverStyle.CARD)
+    /** On its side, Now Playing and Carousel hide the phone's status and navigation bars. */
+    private var fullScreenSideways by mutableStateOf(true)
+    /** Songs with no lyrics of their own are looked up on LRCLIB when Now Playing shows them (off until the user turns it on). */
+    private var autoFindLyrics by mutableStateOf(false)
+    /** Songs already looked up on their own this run, so one with no lyrics online is not asked about again. */
+    private val autoLyricsTried = HashSet<String>()
     private var foreground by mutableStateOf(false)
     private var startPage by mutableStateOf(PlayerScreen.LIBRARY)
     private val motionScale = AppMotionScale()
@@ -151,10 +204,14 @@ class MainActivity : ComponentActivity() {
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var playbackMessage by mutableStateOf("Connecting playback controls…")
     private var playerUi by mutableStateOf(PlayerPresentation())
+    private var sessionCover by mutableStateOf<ByteArray?>(null)
     private var playlistAddIds by mutableStateOf<List<String>>(emptyList())
     private var playlistAddFilter by mutableStateOf<com.evanna.player.library.LibraryFilter?>(null)
     private var playlistSaveQueue by mutableStateOf(false)
+    private var tagEditTarget by mutableStateOf<TagEditTarget?>(null)
     private var navigation by mutableStateOf(listOf(PlayerScreen.LIBRARY))
+    private var openActiveDownloads by mutableStateOf(false)
+    private var focusedPeerDownload by mutableStateOf<PeerSource?>(null)
     private var actionError by mutableStateOf<String?>(null)
     private var selectionSequence = 0L
     private val playing get() = playerUi.playing
@@ -171,10 +228,17 @@ class MainActivity : ComponentActivity() {
     private var levelingMode by mutableStateOf(com.evanna.player.loudness.LevelingMode.OFF)
     private var crossfeed by mutableStateOf(com.evanna.player.equalizer.Crossfeed.OFF)
     private var androidBitPerfect by mutableStateOf(false)
+    private var usbDrops by mutableStateOf<Pair<String,Long>?>(null)
+    private var keptDirectUsb by mutableStateOf<Set<String>>(emptySet())
     private val usbKeys=UsbVolumeKeys()
     private val usbKeyDowns=mutableMapOf<Int,Pair<MediaController,Long>>()
     private var usbKeyIndicator by mutableStateOf<Float?>(null)
     private var usbKeyIndicatorRevision by mutableIntStateOf(0)
+    @Suppress("DEPRECATION")
+    private val installedPackage by lazy { packageManager.getPackageInfo(packageName, 0) }
+    private val installedVersion get() = installedPackage.longVersionCode
+    /** Test builds carry another signing key, so they cannot update from releases. */
+    private val updatesEnabled by lazy { (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) == 0 }
     private var modeChanging by mutableStateOf(false)
     private var signalStatus by mutableStateOf("")
     private var pendingFile: Uri? = null
@@ -194,6 +258,7 @@ class MainActivity : ComponentActivity() {
         followSongRate = extras?.getBoolean(EvannaPlayer.FOLLOW_SONG_RATE, true) ?: true
         maxUsbRate=extras?.getInt(EvannaPlayer.MAX_USB_RATE,if(followSongRate)0 else 48000)?.takeIf {it>0}
         dacProfileKey=extras?.getString(EvannaPlayer.DAC_PROFILE_KEY);dacProfileName=extras?.getString(EvannaPlayer.DAC_PROFILE_NAME)
+        usbDrops=latestUsbDrops(usbDrops,dacProfileKey,extras?.getLong(EvannaPlayer.USB_DROPPED,0L) ?: 0L)
         startVolumeDb = extras?.getFloat(EvannaPlayer.USB_START_VOLUME, USB_START_VOLUME_DEFAULT_DB) ?: USB_START_VOLUME_DEFAULT_DB
         volumeLimitDb = extras?.getFloat(EvannaPlayer.USB_VOLUME_LIMIT,USB_VOLUME_LIMIT_DEFAULT_DB) ?: USB_VOLUME_LIMIT_DEFAULT_DB
         usbKeyStepDb = extras?.getFloat(EvannaPlayer.USB_KEY_STEP,USB_KEY_STEP_DEFAULT_DB) ?: USB_KEY_STEP_DEFAULT_DB
@@ -201,6 +266,9 @@ class MainActivity : ComponentActivity() {
         crossfeed=com.evanna.player.equalizer.storedCrossfeed(extras?.getString(EvannaPlayer.CROSSFEED))
         signalStatus = extras?.getString(EvannaPlayer.SIGNAL_STATUS) ?: ""
         playerUi = playerPresentation(player)
+        if(outputRoute==EvannaPlayer.DLNA_ROUTE)playAfterOpenUntil=0
+        val cover=player.mediaMetadata.artworkData
+        if(!sessionCover.contentEquals(cover))sessionCover=cover
         val keyContext=usbKeyContext()
         if(keyContext!=previousKeys)usbKeys.observe(keyContext)?.let(::sendUsbKeyVolume)
         if(keyContext==null)usbKeyIndicator=null
@@ -266,27 +334,39 @@ class MainActivity : ComponentActivity() {
     @OptIn(ExperimentalLayoutApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        com.evanna.player.equalizer.SoundSettings.load(this)
         LocalLibrary.syncOnLaunch(this)
         playlistAddIds=savedInstanceState?.getStringArrayList("playlistAddIds")?.filter {it.matches(Regex("[0-9a-f]{64}"))}?.take(1000).orEmpty()
         playlistSaveQueue=savedInstanceState?.getBoolean("playlistSaveQueue")==true
+        tagEditTarget = savedInstanceState?.getBundle("tagEditTarget")?.let { target ->
+            target.getString("track")?.let { TagEditTarget(songId = it) }
+                ?: TagEditTarget(album = AlbumIdentity(target.getString("album"), target.getString("albumArtist"), target.getString("edition")))
+        }
         playlistAddFilter=savedInstanceState?.getBundle("playlistAddFilter")?.let {bundle ->
             com.evanna.player.library.libraryContextRequest(bundle.getString("kind"),bundle.getString("value"),bundle.getString("artist"),
-                bundle.getString("search"),null,"PLAY_FIRST")?.filter
+                bundle.getString("search"),null,"PLAY_FIRST",edition=bundle.getString("edition"))?.filter
         }
         lastDac=storedDacIdentity(getSharedPreferences("playback-settings",MODE_PRIVATE).all[LAST_DAC_PREFERENCE] as? String)
         autoConnectEnabled=getSharedPreferences("playback-settings",MODE_PRIVATE).all[AUTO_CONNECT_DAC_PREFERENCE] as? Boolean ?: true
+        keptDirectUsb=(getSharedPreferences("playback-settings",MODE_PRIVATE).all[KEEP_DIRECT_USB_PREFERENCE] as? Set<*>)
+            ?.filterIsInstance<String>()?.toSet().orEmpty()
         // A recreated screen or a launch restored from Recents must not act on the old plug-in again.
         if(shouldHandleAttachIntent(savedInstanceState!=null,intent.flags))handleAttachIntent(intent)
         volumeControlStream = AudioManager.STREAM_MUSIC
         val uiSettings = getSharedPreferences(UI_SETTINGS, MODE_PRIVATE)
         val uiPreferences = uiSettings.all
-        @Suppress("DEPRECATION")
-        val installedVersion = packageManager.getPackageInfo(packageName, 0).longVersionCode
-        val updatesEnabled = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) == 0
         startPage = storedStartPage(uiPreferences[START_PAGE_PREFERENCE])
         navigation = savedInstanceState?.getStringArrayList("playerScreens")?.mapNotNull { value -> PlayerScreen.entries.firstOrNull { it.name == value } }
             ?.takeIf { it.firstOrNull() in startPages && it.size == it.distinct().size } ?: listOf(startPage)
+        routeDownloadsIntent(intent)
         look = storedLook(uiPreferences[LOOK_PREFERENCE])
+        liquidGlass = uiPreferences[GLASS_PREFERENCE] as? Boolean ?: true
+        reduceTransparency = uiPreferences[REDUCE_TRANSPARENCY_PREFERENCE] as? Boolean ?: false
+        increaseContrast = uiPreferences[INCREASE_CONTRAST_PREFERENCE] as? Boolean ?: false
+        sidewaysStyle = SidewaysStyle.stored(uiPreferences[SIDEWAYS_STYLE_PREFERENCE])
+        coverStyle = CoverStyle.stored(uiPreferences[COVER_STYLE_PREFERENCE])
+        fullScreenSideways = uiPreferences[FULL_SCREEN_SIDEWAYS_PREFERENCE] as? Boolean ?: true
+        autoFindLyrics = uiPreferences[FIND_LYRICS_ONLINE_PREFERENCE] as? Boolean ?: false
         motionScale.speed = storedAnimationSpeed(uiPreferences[ANIMATION_SPEED_PREFERENCE])
         fun readSystemMotionScale() = AndroidSettings.Global.getFloat(
             contentResolver, AndroidSettings.Global.ANIMATOR_DURATION_SCALE, 1f)
@@ -310,30 +390,40 @@ class MainActivity : ComponentActivity() {
             val controller = mediaController
             val songId = playerUi.id?.takeIf { playerUi.hasSong }
             val scansFinished = LocalLibrary.scansFinished
-            // Clear the old palette with the old cover as soon as the selected song changes.
-            var artwork by remember(controller, songId, scansFinished) { mutableStateOf<Pair<Bitmap, Color?>?>(null) }
-            LaunchedEffect(controller, songId, scansFinished) {
-                if (controller == null || songId == null) return@LaunchedEffect
+            // On a song change the old cover and palette stay until the new cover is ready, so the player never flashes
+            // the empty note card. A song with no cover clears them, and so does a cover still loading after 0.6 s.
+            var artwork by remember(controller) { mutableStateOf<Pair<Bitmap, Color?>?>(null) }
+            LaunchedEffect(controller, songId, scansFinished, sessionCover) {
+                if (controller == null || songId == null) { artwork = null; return@LaunchedEffect }
+                val slow = launch { delay(600); artwork = null }
                 val decoded = try { currentArtwork(controller, songId) }
                     catch (cancelled: CancellationException) { throw cancelled }
-                    catch (_: Exception) { null } ?: return@LaunchedEffect
-                val accent = withContext(Dispatchers.Default) { sampleArtworkAccent(decoded) }
-                artwork = decoded to accent
+                    catch (_: Exception) { null }
+                val loaded = decoded?.let { it to withContext(Dispatchers.Default) { sampleArtworkAccent(it) } }
+                slow.cancel()
+                artwork = loaded
             }
             val cover = artwork?.first
             val accent = artwork?.second
-            val playerColors = remember(look, accent) { playerColorScheme(look, accent) }
+            val playerColors = remember(accent) { playerColorScheme(accent) }
             EvannaTheme(look, accent) {
                 var licenseIndex by rememberSaveable { mutableStateOf<Int?>(null) }
                 var showOutput by rememberSaveable { mutableStateOf(false) }
-                var outputOrigin by remember { mutableStateOf<Offset?>(null) }
-                val openOutput: (Offset?) -> Unit = { origin ->
+                var outputOrigin by remember { mutableStateOf<Rect?>(null) }
+                val openOutput: (Rect?) -> Unit = { origin ->
                     outputOrigin = origin
                     refreshDevices()
                     showOutput = true
                 }
                 val screen = navigation.last()
                 val savedScreens = rememberSaveableStateHolder()
+                // A screen that leaves the stack opens fresh next time, at the top, as on iOS.
+                // Now Playing keeps its page (cover, lyrics or queue) between openings.
+                val stacked = remember { mutableSetOf<PlayerScreen>().apply { addAll(navigation) } }
+                LaunchedEffect(navigation) {
+                    for (gone in stacked - navigation.toSet()) if (gone != PlayerScreen.NOW_PLAYING) savedScreens.removeState(gone.name)
+                    stacked.clear(); stacked.addAll(navigation)
+                }
                 // Poll only while music plays; player events refresh the position when paused
                 // (a paused app then wakes 0 times from this loop).
                 LaunchedEffect(mediaController, playerUi.playing) {
@@ -343,16 +433,41 @@ class MainActivity : ComponentActivity() {
                     while (mediaController === controller && playerUi.playing) { delay(250); sync() }
                 }
                 LaunchedEffect(usbKeyIndicatorRevision) {delay(1500);usbKeyIndicator=null}
+                LaunchedEffect(LocalLibrary.noticeRevision) { if (LocalLibrary.notice != null) { delay(4000); LocalLibrary.clearNotice() } }
+                // Installing replaces the app and ends its process; stop the music gently first.
+                val installingUpdate = AppUpdater.state is UpdateState.Installing
+                LaunchedEffect(installingUpdate) { if (installingUpdate) mediaController?.pause() }
                 BackHandler(navigation.size > 1) { if (screen == PlayerScreen.NOTICES && licenseIndex != null) licenseIndex = null else back() }
                 // Cancelling "Add to playlist" with system Back must not leak stale add arguments.
                 LaunchedEffect(PlayerScreen.PLAYLISTS in navigation) {
                     if (PlayerScreen.PLAYLISTS !in navigation) { playlistAddIds = emptyList(); playlistAddFilter = null; playlistSaveQueue = false }
                 }
+                LaunchedEffect(PlayerScreen.MUSIC_TAGS in navigation) {
+                    if (PlayerScreen.MUSIC_TAGS !in navigation) tagEditTarget = null
+                }
                 val keyboard = WindowInsets.isImeVisible
                 var dockHeight by remember { mutableIntStateOf(0) }
+                val sideways = sidewaysPhone()
                 val dockInset = if (keyboard) 0.dp else with(LocalDensity.current) { dockHeight.toDp() }
                 val openNotices = { licenseIndex = null; navigate(PlayerScreen.NOTICES) }
                 // Tabs stay alive side by side, so a tab keeps its scroll spot and loaded lists.
+                // Set by the first scroll on the Carousel; cleared when the Carousel is left (see the system bars below).
+                var carouselScrolled by remember { mutableStateOf(false) }
+                val playingMark = playerUi.libraryId?.let { com.evanna.player.library.NowPlayingMark(it, playerUi.playing) }
+                val libraryContent: @Composable (Boolean) -> Unit = { search ->
+                    LibraryScreen(
+                        bottomInset = dockInset,
+                        onSelect = { request, complete -> libraryContext(request) { success -> complete(success); if (success) navigate(PlayerScreen.NOW_PLAYING) } },
+                        onAdd = { id, result -> librarySong(id, true, result) },
+                        onPlayNext = { id, result -> librarySong(id, true, result, next = true) },
+                        searchMode = search, onPlaylists = { openPlaylists() },
+                        onPlaylistSong = { openPlaylists(listOf(it)) }, onPlaylistAlbum = { openPlaylists(filter = it) },
+                        onEditSongTags = { tagEditTarget = TagEditTarget(songId = it); navigate(PlayerScreen.MUSIC_TAGS) },
+                        onEditAlbumTags = { tagEditTarget = TagEditTarget(album = it); navigate(PlayerScreen.MUSIC_TAGS) },
+                        onFavorites = { navigate(PlayerScreen.FAVORITES) }, onRecent = { navigate(PlayerScreen.RECENT) },
+                        onMostPlayed = { navigate(PlayerScreen.MOST) }, onSources = { navigate(PlayerScreen.SOURCES) },
+                        nowPlaying = playingMark)
+                }
                 val tabContent: @Composable (PlayerScreen) -> Unit = { tab ->
                     if (tab == PlayerScreen.OUTPUT) SettingsScreen(tab, null, dockInset, openNotices)
                     else if (tab == PlayerScreen.CAROUSEL) com.evanna.player.library.CarouselScreen(
@@ -362,19 +477,25 @@ class MainActivity : ComponentActivity() {
                         onAdd = { id, result -> librarySong(id, true, result) },
                         onPlayNext = { id, result -> librarySong(id, true, result, next = true) },
                         onPlaylistSong = { openPlaylists(listOf(it)) },
+                        nowPlaying = playingMark,
+                        onScrolled = { carouselScrolled = true },
+                        onEditAlbum = { tagEditTarget = TagEditTarget(album = it); navigate(PlayerScreen.MUSIC_TAGS) },
                     )
-                    else LibraryScreen(
-                        bottomInset = dockInset,
-                        onSelect = { request, complete -> libraryContext(request) { success -> complete(success); if (success) navigate(PlayerScreen.NOW_PLAYING) } },
-                        onAdd = { id, result -> librarySong(id, true, result) },
-                        onPlayNext = { id, result -> librarySong(id, true, result, next=true) },
-                        searchMode = tab == PlayerScreen.SEARCH,onPlaylists={openPlaylists()},
-                        onPlaylistSong={openPlaylists(listOf(it))},onPlaylistAlbum={openPlaylists(filter=it)},onFavorites={navigate(PlayerScreen.FAVORITES)},
-                        onRecent={navigate(PlayerScreen.RECENT)},onMostPlayed={navigate(PlayerScreen.MOST)})
+                    else if (tab == PlayerScreen.SEARCH) {
+                        MusicSearchScreen(dockInset, ::searchQueue, openActiveDownloads, focusedPeerDownload, {
+                            openActiveDownloads = false
+                            focusedPeerDownload = null
+                        }) {
+                            libraryContent(true)
+                        }
+                    }
+                    else libraryContent(false)
                 }
                 // Screens pushed over the tabs; Now Playing is the sheet above everything.
                 val pushedContent: @Composable (PlayerScreen) -> Unit = { shown -> when (shown) {
                     PlayerScreen.CAROUSEL, PlayerScreen.LIBRARY, PlayerScreen.SEARCH, PlayerScreen.NOW_PLAYING -> Unit
+                    PlayerScreen.SOURCES -> com.evanna.player.sources.SourcesScreen(::back,dockInset,::playSource)
+                    PlayerScreen.MUSIC_TAGS -> com.evanna.player.metadata.MusicTagsScreen(::back, dockInset, tagEditTarget)
                     PlayerScreen.PLAYLISTS -> com.evanna.player.user.PlaylistsScreen(::back,::playPlaylist,::saveQueuePlaylist,
                         playlistAddIds,playlistAddFilter,playlistSaveQueue,onAdded={playlistAddIds=emptyList();playlistAddFilter=null;playlistSaveQueue=false;back()})
                     PlayerScreen.FAVORITES,PlayerScreen.RECENT,PlayerScreen.MOST -> {
@@ -384,10 +505,8 @@ class MainActivity : ComponentActivity() {
                     PlayerScreen.OUTPUT, PlayerScreen.AUDIO_OUTPUT, PlayerScreen.LIBRARY_SETTINGS,
                     PlayerScreen.APPEARANCE, PlayerScreen.SETTINGS_TOOLS -> SettingsScreen(shown, ::back, dockInset, openNotices)
                     PlayerScreen.DECODE -> LocalDecodeScreen(onBack = ::back)
-                    PlayerScreen.EQUALIZER -> key(dacProfileKey) {
-                        com.evanna.player.equalizer.EqualizerScreen(dacProfileKey,::back,::chooseEqualizer,dockInset)
-                    }
-                    PlayerScreen.DIAGNOSTICS -> CrashReportsScreen(onBack = ::back)
+                    PlayerScreen.EQUALIZER -> com.evanna.player.equalizer.EqualizerScreen(::back,dockInset)
+                    PlayerScreen.DIAGNOSTICS -> CrashReportsScreen(onBack = ::back, bottomInset = dockInset)
                     PlayerScreen.NOTICES -> Column(Modifier.fillMaxSize()) {
                         val entry = licenseIndex?.let(licenseFiles::get)
                         // Hoisted so Back from a license restores the list's exact scroll spot.
@@ -408,7 +527,7 @@ class MainActivity : ComponentActivity() {
                 val modalOpen = showOutput || pending != null
                 val focus = LocalFocusManager.current
                 val softwareKeyboard = LocalSoftwareKeyboardController.current
-                LaunchedEffect(wantedOpen, motion.dragging) { if (!motion.dragging) motion.settle(wantedOpen, track) }
+                LaunchedEffect(wantedOpen, motion.dragging, motion.releases) { if (!motion.dragging) motion.settle(wantedOpen, track) }
                 LaunchedEffect(look, playerVisible) { applySystemBars(look, playerVisible) }
                 LaunchedEffect(wantedOpen, playerVisible) {
                     if (playerVisible) focus.clearFocus(force = true)
@@ -420,45 +539,98 @@ class MainActivity : ComponentActivity() {
                 }
                 val pushed = pushedScreen(navigation)
                 val dockTab = selectedTab(navigation)
-                var dockNavigationHidden by remember(dockTab, pushed, playerUi.hasSong) { mutableStateOf(false) }
+                // On its side, Now Playing and the Carousel take the whole screen: the clock and the home line stay hidden
+                // until a swipe in from an edge shows them for a moment (Settings → Appearance).
+                val carouselShown = pushed == null && dockTab == PlayerScreen.CAROUSEL
+                val fullScreen = fullScreenSideways && sideways && (playerVisible || carouselShown)
+                // Upright, the first scroll on the Carousel hides the clock's row too, and the covers move up into it. It comes
+                // back when the Carousel is left or Now Playing opens; a swipe down from the top edge shows it for a moment.
+                LaunchedEffect(carouselShown) { if (!carouselShown) carouselScrolled = false }
+                val statusAway = carouselShown && carouselScrolled && !sideways && !playerVisible
+                LaunchedEffect(fullScreen, statusAway) {
+                    val bars = WindowCompat.getInsetsController(window, window.decorView)
+                    bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    when {
+                        fullScreen -> bars.hide(WindowInsetsCompat.Type.systemBars())
+                        statusAway -> { bars.show(WindowInsetsCompat.Type.navigationBars()); bars.hide(WindowInsetsCompat.Type.statusBars()) }
+                        else -> bars.show(WindowInsetsCompat.Type.systemBars())
+                    }
+                }
+                // Scrolling a tab down folds the dock into one row; scrolling up, a new tab or a new screen opens it again.
+                // On its side the Carousel's dock leaves the screen instead, and comes back the same way.
+                var dockFolded by remember(dockTab, pushed, playerUi.hasSong) { mutableStateOf(false) }
+                LaunchedEffect(playerVisible) { if (playerVisible && sideways) dockFolded = false }
+                val talkBack = remember { getSystemService(AccessibilityManager::class.java)?.isTouchExplorationEnabled == true }
+                val dockAway = sideways && carouselShown && dockFolded && !talkBack
+                val dockGone by animateFloatAsState(if (dockAway) 1f else 0f, tween(if (dockAway) 320 else 260, easing = FastOutSlowInEasing),
+                    label = "dock away")
+                val glassTier = glassTier(Build.VERSION.SDK_INT, liquidGlass, reduceTransparency)
+                val legacyGlass = glassTier.samplesDockStill(Build.VERSION.SDK_INT, reduceTransparency, increaseContrast)
+                val dockSettled by remember { derivedStateOf { dockGone == 0f } }
+                val stillVisible = legacyGlass && !keyboard && !playerVisible && !dockAway && dockSettled
+                val dockChanges = if (stillVisible) remember { Channel<Unit>(Channel.CONFLATED) } else null
                 val dockThreshold = with(LocalDensity.current) { 32.dp.toPx() }
-                val dockScroll = remember(dockTab, pushed, playerUi.hasSong, dockThreshold) {
+                val dockScroll = remember(dockTab, pushed, playerUi.hasSong, dockThreshold, dockChanges) {
                     object : NestedScrollConnection {
                         private var distance = 0f
 
                         override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                            if (consumed != Offset.Zero) dockChanges?.trySend(Unit)
                             if (source != NestedScrollSource.UserInput) return Offset.Zero
                             val dy = consumed.y.takeUnless { it == 0f } ?: available.y.coerceAtLeast(0f)
                             if (dy == 0f) return Offset.Zero
                             if (distance * dy < 0f) distance = 0f
                             distance += dy
                             when {
-                                distance <= -dockThreshold -> { dockNavigationHidden = true; distance = 0f }
-                                distance >= dockThreshold -> { dockNavigationHidden = false; distance = 0f }
+                                distance <= -dockThreshold -> { dockFolded = true; distance = 0f }
+                                distance >= dockThreshold -> { dockFolded = false; distance = 0f }
                             }
                             return Offset.Zero
                         }
                     }
                 }
+                val pageColor = EvannaDesign.colorScheme.background
+                // The recording starts from the page colour: a transparent gap would blur to black.
+                val recordPage = remember(pageColor, dockChanges) {
+                    val draw: ContentDrawScope.() -> Unit = { drawRect(pageColor); drawContent(); dockChanges?.trySend(Unit) }
+                    draw
+                }
+                val pageBackdrop = rememberLayerBackdrop(onDraw = recordPage)
+                val liveBackdrop = glassTier.samplesBackdrop && !increaseContrast
+                val dockStill = if (dockChanges != null) rememberDockStill(pageBackdrop, dockChanges, dockHeight) else null
+                val glass = remember(glassTier, pageBackdrop, reduceTransparency, increaseContrast, dockStill) {
+                    GlassContext(glassTier, pageBackdrop.takeIf { liveBackdrop }, reduceTransparency, increaseContrast, dockStill)
+                }
+                // Controls everywhere read the tier, so pressed controls only lift into glass while glass is on.
+                // Only the dock gets the recorded page to sample.
+                val glassControls = remember(glassTier, reduceTransparency, increaseContrast) {
+                    GlassContext(glassTier, null, reduceTransparency, increaseContrast)
+                }
+                CompositionLocalProvider(LocalGlass provides glassControls) {
                 Surface(Modifier.fillMaxSize(), color = EvannaDesign.colorScheme.background) {
                 Box(Modifier.fillMaxSize().onSizeChanged { motion.travelPx = it.height }) {
                     // The app under the sheet is never taken apart, so closing Now Playing finds the tab exactly as it was.
                     // While the sheet is open its contents are hidden from screen readers.
                     Box(Modifier.fillMaxSize().playerFocusScope(blocked = playerVisible)) {
+                        // Each page paints its background to the screen's edges, camera cutout included, and keeps
+                        // only its content out of the cutout and side bars.
+                        val sideInsets = Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
                         Box(Modifier.fillMaxSize()
-                            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+                            .then(if (liveBackdrop || dockChanges != null) Modifier.layerBackdrop(pageBackdrop) else Modifier)
                             .imePadding()) {
                             val covered = playerVisible || pushed != null
                             CompositionLocalProvider(LocalCovered provides covered) {
                                 // Covered tabs stay silent to screen readers and Back, and never receive touches:
                                 // empty gutters on a pushed screen or the sheet must not tap through to the tabs.
                                 Box(Modifier.fillMaxSize().then(if (covered) Modifier.clearAndSetSemantics {}.blockTouches()
-                                    else if (dockTab == PlayerScreen.LIBRARY && playerUi.hasSong) Modifier.nestedScroll(dockScroll) else Modifier)) {
+                                    else Modifier.nestedScroll(dockScroll))) {
                                     // The Carousel tab owns its horizontal drags.
                                     TabPager(baseTab(navigation), ::selectTab) { tab ->
                                         val insets = if (tab == PlayerScreen.OUTPUT)
                                             Modifier.statusBarsPadding().padding(horizontal = 16.dp) else Modifier
-                                        Box(Modifier.fillMaxSize().background(screenBackground(tab)).then(insets)) { tabContent(tab) }
+                                        // On its side the Carousel draws its moving backdrop edge to edge and pads itself.
+                                        val sides = if (tab == PlayerScreen.CAROUSEL && sideways) Modifier else sideInsets
+                                        Box(Modifier.fillMaxSize().background(screenBackground(tab)).then(sides).then(insets)) { tabContent(tab) }
                                     }
                                 }
                             }
@@ -481,7 +653,7 @@ class MainActivity : ComponentActivity() {
                                             color = screenBackground(shown)) {
                                             // EQ and Settings reserve their own scroll space below the dock.
                                             val bottom = if (shown in settingsPages || shown == PlayerScreen.EQUALIZER) 0.dp else dockInset
-                                            Box(Modifier.fillMaxSize().statusBarsPadding().padding(horizontal = 16.dp).padding(bottom = bottom)) {
+                                            Box(Modifier.fillMaxSize().then(sideInsets).statusBarsPadding().padding(horizontal = 16.dp).padding(bottom = bottom)) {
                                                 savedScreens.SaveableStateProvider(shown.name) { pushedContent(shown) }
                                             }
                                         }
@@ -489,19 +661,37 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         }
-                        if (!keyboard) PlayerDock(dockTab, ::selectTab,
+                        // Lists fade out just above the mini player, and the page colour fills the rest, so no words show in the
+                        // dock's gaps. The glass still sees the list: the floor is not part of the recorded page.
+                        // The Carousel paints its own backdrop there, so it keeps the light fade under see-through controls.
+                        val underDock = pushed ?: dockTab
+                        if (!keyboard && dockHeight > 0) {
+                            if (underDock != PlayerScreen.CAROUSEL) {
+                                val fadeShare = FloorFade / (dockInset + FloorFade)
+                                Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(dockInset + FloorFade)
+                                    .background(solidFloorBrush(screenBackground(underDock), fadeShare)))
+                            } else if (glassTier != GlassTier.SOLID)
+                                Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(dockInset + 28.dp)
+                                    .graphicsLayer { alpha = 1f - dockGone }.background(floorBrush(pageColor)))
+                        }
+                        if (!keyboard) CompositionLocalProvider(LocalGlass provides glass) { PlayerDock(dockTab, ::selectTab,
                             listOf(Triple(PlayerScreen.CAROUSEL, "Carousel", PlayerIcons.AlbumCarousel),
                                 Triple(PlayerScreen.LIBRARY, "Library", musicNote),
-                                Triple(PlayerScreen.OUTPUT, "Settings", Icons.Filled.Settings)),
-                            Icons.Filled.Search, playerUi.hasSong, dockNavigationHidden,
-                            Modifier.align(Alignment.BottomCenter).onSizeChanged { dockHeight = it.height }
+                                Triple(PlayerScreen.OUTPUT, "Settings", PlayerIcons.Gear)),
+                            // On its side the phone is short, so the dock is always one row and never folds.
+                            PlayerIcons.Search, playerUi.hasSong, dockFolded && !sideways, { dockFolded = false },
+                            Modifier.align(Alignment.BottomCenter)
+                                // Slid out of sight it keeps its size, so the Carousel underneath never moves.
+                                .graphicsLayer { translationY = size.height * dockGone; alpha = 1f - dockGone }
+                                .then(if (dockAway) Modifier.clearAndSetSemantics {} else Modifier)
+                                .onSizeChanged { dockHeight = it.height }
                                 .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
-                                .padding(start = 16.dp, end = 16.dp, bottom = 8.dp)) {
+                                .padding(start = 16.dp, end = 16.dp, bottom = if (sideways) 4.dp else 8.dp), oneRow = sideways) { compact ->
                             MiniPlayer(playerUi, cover, { setPlayerOpen(true) }, ::togglePlayback,
                                 onPrevious = { mediaController?.seekToPreviousMediaItem() },
                                 onNext = { mediaController?.seekToNextMediaItem() },
-                                onOutput = { openOutput(null) }, motion = motion, flying = flying, onOpenChange = setPlayerOpen)
-                        }
+                                onOutput = openOutput, motion = motion, flying = flying, onOpenChange = setPlayerOpen, compact = compact)
+                        } }
                     }
                     if (playerVisible) {
                         PlayerSheet(motion, cover, flying, wantedOpen && settledOpen, track, setPlayerOpen) {
@@ -517,7 +707,9 @@ class MainActivity : ComponentActivity() {
                                     onRemove = { editQueue(PlaybackService.REMOVE_QUEUE, it) },
                                     onSavePlaylist = { openPlaylists(saveQueue = true) }, loadArtwork = ::queueArtwork,
                                     motion = motion, flying = flying, wantedOpen = wantedOpen,
-                                    outputSheetOpen = showOutput,
+                                    outputSheetOpen = showOutput, sidewaysStyle = sidewaysStyle, loadSongInfo = ::currentSongInfo,
+                                    coverStyle = coverStyle, findLyrics = ::findLyricsOnline, chooseLyricsSource = ::chooseLyricsSource,
+                                    autoFindLyrics = autoFindLyrics, lyricsRevision = LocalLibrary.scansFinished,
                                     onConvert = if (outputRoute == "DIRECT_USB" && usbPolicy == UsbPlaybackPolicy.STRICT &&
                                         playerUi.canPlayPause && !playing) ::playConvertedOnce else null)
                             } }
@@ -527,6 +719,7 @@ class MainActivity : ComponentActivity() {
                         !modalOpen && !keyboard && !motion.dragging && !playerVisible &&
                             pushed == null && !LocalLibrary.managingFolders, ::openSourceLink)
                     UsbVolumeIndicator(usbKeyIndicator)
+                    NoticeCapsule(LocalLibrary.notice)
                     if (showOutput) ProvideEvannaColors(playerColors) {
                         AudioOutputSheet(
                             state = playerUi,
@@ -558,8 +751,10 @@ class MainActivity : ComponentActivity() {
                                     if (device.permitted) checkPlaybackReadiness() else requestAccess()
                                 }
                             }
+                            com.evanna.player.casting.RendererPicker(mediaController)
                         }
                     }
+                }
                 }
                 }
             }
@@ -571,6 +766,17 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleAttachIntent(intent)
+        routeDownloadsIntent(intent)
+    }
+
+    private fun routeDownloadsIntent(intent: Intent) {
+        if (!intent.getBooleanExtra(OPEN_ACTIVE_DOWNLOADS, false)) return
+        intent.removeExtra(OPEN_ACTIVE_DOWNLOADS)
+        val source = intent.getStringExtra(FOCUSED_PEER_DOWNLOAD)
+        intent.removeExtra(FOCUSED_PEER_DOWNLOAD)
+        focusedPeerDownload = PeerSource.entries.firstOrNull { it.name == source }
+        selectTab(PlayerScreen.SEARCH)
+        openActiveDownloads = true
     }
 
     /**
@@ -594,7 +800,7 @@ class MainActivity : ComponentActivity() {
         val state = devices.firstOrNull { it.device.deviceId == id } ?: return
         if (id == activeDacId || id == autoConnectingId) return
         val eligible = shouldAutoConnect(autoConnectEnabled, sameDac(lastDac, state.device.dacIdentity()), state.permitted,
-            alreadyOpen = false, busy = autoConnectingId != null || pending != null || playerUi.playing)
+            alreadyOpen = false, busy = autoConnectingId != null || pending != null || playerUi.playing || outputRoute==EvannaPlayer.DLNA_ROUTE)
         if (!eligible) { message = "${state.device.dacIdentity().displayName} connected. Choose an output to use it."; return }
         selectedId = id
         autoConnectingId = id
@@ -608,6 +814,15 @@ class MainActivity : ComponentActivity() {
         if (saved) autoConnectEnabled = enabled else message = "The setting could not be saved. Check free storage and try again."
     }
 
+    private fun keepDirectUsb() {
+        val key = dacProfileKey ?: return
+        val kept = keptDirectUsb + key
+        val saved = runCatching {
+            getSharedPreferences("playback-settings", MODE_PRIVATE).edit().putStringSet(KEEP_DIRECT_USB_PREFERENCE, kept).commit()
+        }.getOrDefault(false)
+        if (saved) keptDirectUsb = kept else message = "The setting could not be saved. Check free storage and try again."
+    }
+
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         // Background music keeps the process alive; large decoded covers should not stay with it.
@@ -619,7 +834,16 @@ class MainActivity : ComponentActivity() {
         outState.putStringArrayList("playlistAddIds",ArrayList(playlistAddIds));outState.putBoolean("playlistSaveQueue",playlistSaveQueue)
         playlistAddFilter?.let {filter ->outState.putBundle("playlistAddFilter",Bundle().apply {
             putString("kind",filter.kind?.name);putString("value",filter.value);putString("artist",filter.albumArtist);putString("search",filter.search)
+            putString("edition", filter.edition)
         })}
+        tagEditTarget?.let { target ->
+            outState.putBundle("tagEditTarget", Bundle().apply {
+                putString("track", target.songId)
+                putString("album", target.album?.title)
+                putString("albumArtist", target.album?.albumArtist)
+                putString("edition", target.album?.edition)
+            })
+        }
         super.onSaveInstanceState(outState)
     }
 
@@ -655,6 +879,9 @@ class MainActivity : ComponentActivity() {
         // One large cover serves both Now Playing and the mini player.
         return source.getString(PlaybackService.LIBRARY_ID)?.let { cache.song(it, ArtworkSize.LARGE) }
             ?: source.getString(PlaybackService.FILE_URI)?.let { cache.file(id, it, ArtworkSize.LARGE) }
+            ?: sessionCover?.takeIf {playerUi.id==id && it.isNotEmpty()}?.let {bytes ->
+                withContext(Dispatchers.Default){android.graphics.BitmapFactory.decodeByteArray(bytes,0,bytes.size)}
+            }
     }
     /** A small cover for a queue row; null when there is none or the controls are gone. */
     private suspend fun queueArtwork(id: String): Bitmap? {
@@ -664,18 +891,57 @@ class MainActivity : ComponentActivity() {
         return source.getString(PlaybackService.LIBRARY_ID)?.let { cache.song(it, ArtworkSize.SMALL) }
             ?: source.getString(PlaybackService.FILE_URI)?.let { cache.file(id, it, ArtworkSize.SMALL) }
     }
-    /** Null when the song has no lyrics; throws when its file cannot be read or controls are disconnected. */
-    private suspend fun currentLyrics(id: String): Lyrics? {
+    /** The library's row for a queue song (tags, added date); null for a single file or when the controls are gone. */
+    private suspend fun currentSongInfo(id: String): com.evanna.player.library.LibrarySong? {
+        val controller = mediaController ?: return null
+        val library = sourceOf(controller, id)?.getString(PlaybackService.LIBRARY_ID) ?: return null
+        return withContext(Dispatchers.IO) { LocalLibrary.database(applicationContext).song(library) }
+    }
+    private suspend fun currentLyrics(id: String): LyricsSelection {
         val controller = mediaController ?: throw java.io.IOException("PLAYBACK_DISCONNECTED")
         val source = sourceOf(controller, id) ?: throw java.io.IOException("LYRICS_SOURCE_UNAVAILABLE")
         val lyrics = LocalLibrary.lyrics(applicationContext)
-        return source.getString(PlaybackService.LIBRARY_ID)?.let { lyrics.song(applicationContext, it) }
-            ?: source.getString(PlaybackService.FILE_URI)?.let { lyrics.file(applicationContext, id, it) }
+        return source.getString(PlaybackService.LIBRARY_ID)?.let { lyrics.selection(applicationContext, it, null) }
+            ?: source.getString(PlaybackService.FILE_URI)?.let { lyrics.selection(applicationContext, id, it) }
+            ?: LyricsVersions().resolve(LyricsSource.AUTOMATIC)
+    }
+
+    private suspend fun chooseLyricsSource(id: String, preference: LyricsSource) {
+        val controller = mediaController ?: throw java.io.IOException("PLAYBACK_DISCONNECTED")
+        val source = sourceOf(controller, id) ?: throw java.io.IOException("LYRICS_SOURCE_UNAVAILABLE")
+        val libraryId = source.getString(PlaybackService.LIBRARY_ID)
+        val file = if (libraryId == null) source.getString(PlaybackService.FILE_URI)
+            ?: throw java.io.IOException("LYRICS_SOURCE_UNAVAILABLE") else null
+        currentCoroutineContext().ensureActive()
+        LocalLibrary.lyrics(applicationContext).choose(applicationContext, libraryId ?: id, file, preference)
+    }
+
+    private suspend fun findLyricsOnline(id: String, query: LyricsQuery, auto: Boolean): FoundLyrics {
+        if (auto && !autoLyricsTried.add(id)) return FoundLyrics.NotFound
+        val controller = mediaController ?: throw java.io.IOException("PLAYBACK_DISCONNECTED")
+        val source = sourceOf(controller, id) ?: throw java.io.IOException("LYRICS_SOURCE_UNAVAILABLE")
+        val library = source.getString(PlaybackService.LIBRARY_ID)
+        val file = if (library == null) source.getString(PlaybackService.FILE_URI) ?: throw java.io.IOException("LYRICS_SOURCE_UNAVAILABLE") else null
+        val (text, _) = when (val match = LrcLib.lookup(query, lrcLibClient(installedPackage.versionName.orEmpty()))) {
+            LyricsLookup.NotFound -> return FoundLyrics.NotFound
+            LyricsLookup.Instrumental -> return FoundLyrics.Instrumental
+            is LyricsLookup.Match -> match
+        }
+        currentCoroutineContext().ensureActive()
+        if (mediaController !== controller || controller.currentMediaItem?.mediaId != id) return FoundLyrics.NotFound
+        val resolver = LocalLibrary.lyrics(applicationContext)
+        val place = if (auto) resolver.keep(applicationContext, library ?: id, file, text).place else {
+            resolver.keepFetched(applicationContext, library ?: id, file, text)
+            LyricsPlace.IN_APP
+        }
+        return FoundLyrics.Found(place)
     }
 
     override fun onResume() {
         super.onResume()
         foreground = true
+        // Back from Android's "Install unknown apps" switch: finish the update if it is now allowed.
+        if (updatesEnabled) AppUpdater.resume(this)
     }
 
     override fun onPause() {
@@ -773,6 +1039,7 @@ class MainActivity : ComponentActivity() {
         val result = controller.sendCustomCommand(SessionCommand(PlaybackService.OPEN_USB, Bundle.EMPTY),
             Bundle().apply {
                 putInt(PlaybackService.DEVICE_ID, id)
+                putBoolean(PlaybackService.AUTO_ATTACH,play)
             })
         result.addListener({
             autoConnectingId = null
@@ -848,6 +1115,54 @@ class MainActivity : ComponentActivity() {
             putString(PlaybackService.QUEUE_ID,id);putBoolean(EvannaPlayer.FAVORITE,selected)
         })
         reply.addListener({if(mediaController===controller && runCatching {reply.get().resultCode}.getOrNull()!=SessionResult.RESULT_SUCCESS)actionError="The favorite could not be changed."},mainExecutor)
+    }
+    private fun searchQueue(tracks: List<SearchTrack>, action: SearchQueueAction, complete: (Boolean) -> Unit) {
+        val controller = mediaController ?: run { complete(false); return }
+        lifecycleScope.launch {
+            val ids = try {
+                withContext(Dispatchers.IO) {
+                    val catalog = SourceCatalog(applicationContext)
+                    tracks.map(catalog::searchPlaybackId)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                complete(false)
+                return@launch
+            }
+            if (mediaController !== controller) {
+                complete(false)
+                return@launch
+            }
+            val reply = controller.sendCustomCommand(SessionCommand(PlaybackService.SEARCH_QUEUE, Bundle.EMPTY), Bundle().apply {
+                putStringArrayList(PlaybackService.SEARCH_IDS, ArrayList(ids))
+                putString(PlaybackService.CONTEXT_ACTION, action.name)
+            })
+            reply.addListener({
+                val accepted = mediaController === controller && runCatching { reply.get().resultCode }.getOrNull() == SessionResult.RESULT_SUCCESS
+                complete(accepted)
+                if (accepted) {
+                    refreshPlayback(controller)
+                    if (action == SearchQueueAction.PLAY) navigate(PlayerScreen.NOW_PLAYING)
+                }
+            }, mainExecutor)
+        }
+    }
+
+    private fun playSource(ref:com.evanna.player.sources.SourceReference,action:String,complete:(Boolean)->Unit) {
+        val controller=mediaController ?: run {complete(false);return}
+        val reply=controller.sendCustomCommand(SessionCommand(action,Bundle.EMPTY),Bundle().apply {
+            putString(PlaybackService.SOURCE_REF,ref.encoded)
+        })
+        reply.addListener({
+            val success=mediaController===controller && runCatching {reply.get().resultCode}.getOrNull()==SessionResult.RESULT_SUCCESS
+            complete(success)
+            if(success && action==PlaybackService.SELECT_SOURCE){
+                controller.play()
+                refreshPlayback(controller)
+                navigate(PlayerScreen.NOW_PLAYING)
+            }
+        },mainExecutor)
     }
     private fun playPersonal(view:com.evanna.player.user.PersonalView,id:String?,shuffle:Boolean,complete:(Boolean)->Unit) {
         val controller=mediaController ?: run {complete(false);return}
@@ -942,6 +1257,7 @@ class MainActivity : ComponentActivity() {
         val result=controller.sendCustomCommand(SessionCommand(PlaybackService.SELECT_LIBRARY_CONTEXT,Bundle.EMPTY),Bundle().apply {
             putString(PlaybackService.CONTEXT_KIND,request.filter.kind?.name ?: "SONGS")
             putString(PlaybackService.CONTEXT_VALUE,request.filter.value);putString(PlaybackService.ALBUM_ARTIST,request.filter.albumArtist)
+            putString(PlaybackService.ALBUM_EDITION,request.filter.edition)
             putString(PlaybackService.SEARCH,request.filter.search);putString(PlaybackService.START_ID,request.startId)
             putString(PlaybackService.CONTEXT_ACTION,request.action.name)
             putString(PlaybackService.SORT,request.filter.sort.name)
@@ -952,11 +1268,9 @@ class MainActivity : ComponentActivity() {
                 val success=response?.resultCode==SessionResult.RESULT_SUCCESS
                 if(success) {
                     actionError=null;refreshPlayback(controller)
+                    // The music starting is the answer; only a cut-short queue needs a note.
                     val count=response!!.extras.getInt(PlaybackService.QUEUE_COUNT)
-                    com.evanna.player.library.LocalLibrary.status=if(response.extras.getBoolean(PlaybackService.QUEUE_TRUNCATED))
-                        "Queue limited to $count songs from this part of the list." else "Queued $count songs."
-                    if(response.extras.getBoolean(PlaybackService.QUEUE_TRUNCATED))android.widget.Toast.makeText(this,
-                        com.evanna.player.library.LocalLibrary.status,android.widget.Toast.LENGTH_LONG).show()
+                    if(response.extras.getBoolean(PlaybackService.QUEUE_TRUNCATED))showNotice("Queue limited to $count songs from this part of the list.")
                 }
                 complete(success)
             }
@@ -1073,16 +1387,6 @@ class MainActivity : ComponentActivity() {
         },mainExecutor)
     }
 
-    private fun chooseEqualizer(args:Bundle,complete:(Boolean)->Unit) {
-        val controller=mediaController ?: return complete(false)
-        val result=controller.sendCustomCommand(SessionCommand(PlaybackService.SET_EQUALIZER,Bundle.EMPTY),args)
-        result.addListener({
-            val success=runCatching {result.get().resultCode==SessionResult.RESULT_SUCCESS}.getOrDefault(false)
-            if(mediaController===controller)refreshPlayback(controller)
-            complete(success)
-        },mainExecutor)
-    }
-
     private fun selectAndroidOutput() = selectAndroidOutput(false)
 
     private fun selectAndroidOutput(bitPerfect: Boolean, onlyIfUnselected: Boolean = false) {
@@ -1153,7 +1457,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private val settingsPages = setOf(PlayerScreen.OUTPUT, PlayerScreen.AUDIO_OUTPUT, PlayerScreen.LIBRARY_SETTINGS,
-        PlayerScreen.APPEARANCE, PlayerScreen.SETTINGS_TOOLS)
+        PlayerScreen.APPEARANCE, PlayerScreen.SETTINGS_TOOLS, PlayerScreen.MUSIC_TAGS)
 
     /** Settings and EQ use the grouped background. Lists sit on the plain one. */
     @Composable
@@ -1163,9 +1467,7 @@ class MainActivity : ComponentActivity() {
 
     /** Dark looks need light status and navigation bar icons; the light look needs dark ones. */
     private fun applySystemBars(look: EvannaLook, playerVisible: Boolean = false) {
-        val bars = if (look.dark || playerVisible) SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
-            else SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
-        enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
+        applyEvannaSystemBars(look.dark || playerVisible)
     }
 
     private fun chooseLook(choice: EvannaLook) {
@@ -1177,15 +1479,15 @@ class MainActivity : ComponentActivity() {
         startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
         true
     } catch (_: ActivityNotFoundException) {
-        Toast.makeText(this, "No browser is installed to open the source link.", Toast.LENGTH_LONG).show()
+        showNotice("No browser is installed to open the source link.")
         false
     }
 
-    @OptIn(ExperimentalLayoutApi::class)
+    private fun showNotice(text: String) = LocalLibrary.showNotice(text)
+
     @Composable
     private fun SettingsScreen(page: PlayerScreen, onBack: (() -> Unit)?, bottomInset: Dp, onNotices: () -> Unit) {
-        val colors = EvannaDesign.colorScheme
-        val muted = colors.onSurfaceVariant
+        val muted = EvannaDesign.colorScheme.onSurfaceVariant
         var settingsQuery by rememberSaveable { mutableStateOf("") }
         var showMusicFolders by rememberSaveable { mutableStateOf(false) }
         val profile=dacProfileKey
@@ -1196,63 +1498,44 @@ class MainActivity : ComponentActivity() {
             PlayerScreen.SETTINGS_TOOLS -> "Diagnostics and notices"
             else -> "Settings"
         }
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp), contentPadding = PaddingValues(top = 8.dp, bottom = 24.dp + bottomInset)) {
+        // iOS inset-grouped Settings: each item is one group with its header above and its notes below.
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(24.dp), contentPadding = PaddingValues(top = 8.dp, bottom = 24.dp + bottomInset)) {
             item {
-                if (onBack != null) ScreenHeader(title, onBack)
-                else Text("Settings", style = EvannaDesign.typography.headlineSmall, fontSize = 34.sp,
-                    lineHeight = 40.sp, fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(top = 24.dp).semantics { heading() })
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    if (onBack != null) ScreenHeader(title, onBack)
+                    else Text("Settings", style = EvannaDesign.typography.headlineSmall, fontSize = 34.sp,
+                        lineHeight = 40.sp, fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(top = 24.dp).semantics { heading() })
+                    if (page == PlayerScreen.OUTPUT) SearchField(settingsQuery, { settingsQuery = it.take(120) }, "Search settings",
+                        Modifier.fillMaxWidth(), clearLabel = "Clear settings search")
+                }
             }
             if (page == PlayerScreen.OUTPUT) {
-                val panelFill = colors.surfaceContainer.copy(alpha = 0.74f)
-                item {
-                    val shape = EvannaDesign.shapes.small
-                    TextField(settingsQuery, { settingsQuery = it.take(120) },
-                        modifier = Modifier.fillMaxWidth().border(evannaHairline(0.6f), shape),
-                        label = "Search settings", leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
-                        trailingIcon = if (settingsQuery.isNotEmpty()) ({
-                            IconButton(onClick = { settingsQuery = "" }) { Icon(Icons.Filled.Clear, "Clear settings search") }
-                        }) else null,
-                        shape = shape, colors = fieldColors(
-                            focused = colors.surfaceContainerHigh.copy(alpha = 0.86f), unfocused = panelFill))
-                }
+                val query = settingsQuery.trim()
                 val sections = listOf(
                     "Audio" to listOf(
-                        Triple("Audio output and USB", routeLabel(outputRoute), PlayerScreen.AUDIO_OUTPUT),
-                        Triple("Equalizer", "Graphic, parametric and AutoEq", PlayerScreen.EQUALIZER),
+                        SettingsEntry("Audio output and USB", null, routeLabel(outputRoute), PlayerScreen.AUDIO_OUTPUT, PlayerIcons.VolumeUp, TilePink),
+                        SettingsEntry("Equalizer", "Graphic and parametric, on every output", null, PlayerScreen.EQUALIZER, PlayerIcons.Pipeline, TileOrange),
                     ),
                     "App" to listOf(
-                        Triple("Library settings", "Manage folders and open files", PlayerScreen.LIBRARY_SETTINGS),
-                        Triple("Appearance", look.label, PlayerScreen.APPEARANCE),
-                        Triple("Diagnostics and notices", "Signal status, file checks and licenses", PlayerScreen.SETTINGS_TOOLS),
+                        SettingsEntry("Library settings", "Manage folders and open files", null, PlayerScreen.LIBRARY_SETTINGS, musicNote, TilePurple),
+                        SettingsEntry("Music Tags", "Missing tags and bulk editing", null, PlayerScreen.MUSIC_TAGS, musicNote, TileOrange),
+                        SettingsEntry("Sources", "Music servers and audio links", null, PlayerScreen.SOURCES, PlayerIcons.Sources, TilePurple),
+                        SettingsEntry("Appearance", null, look.label, PlayerScreen.APPEARANCE, PlayerIcons.Appearance, TileBlue),
+                        SettingsEntry("Diagnostics and notices", "Signal status, file checks and licenses", null, PlayerScreen.SETTINGS_TOOLS,
+                            PlayerIcons.Pulse, TileGray),
                     ),
-                ).map { (heading, rows) ->
-                    heading to rows.filter { (label, subtitle) ->
-                        label.contains(settingsQuery.trim(), ignoreCase = true) || subtitle.contains(settingsQuery.trim(), ignoreCase = true)
-                    }
-                }.filter { it.second.isNotEmpty() }
-                if (sections.isEmpty()) item { Text("No matching settings", color = muted) }
+                ).map { (heading, rows) -> heading to rows.filter { it.matches(query) } }.filter { it.second.isNotEmpty() }
+                if (sections.isEmpty()) item { Text("No matching settings", color = muted, modifier = Modifier.padding(horizontal = 16.dp)) }
                 for ((heading, rows) in sections) item(key = heading) {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(heading, style = EvannaDesign.typography.labelMedium, color = muted,
-                            modifier = Modifier.semantics { heading() })
-                        Surface(shape = EvannaDesign.shapes.small, color = panelFill, border = evannaHairline(0.6f)) {
-                            Column(Modifier.padding(horizontal = 12.dp)) {
-                                rows.forEachIndexed { index, (label, subtitle, target) ->
-                                    if (index > 0) HorizontalDivider(color = muted.copy(alpha = 0.15f))
-                                    val icon = when (target) {
-                                        PlayerScreen.AUDIO_OUTPUT -> PlayerIcons.VolumeUp
-                                        PlayerScreen.EQUALIZER -> PlayerIcons.Pipeline
-                                        PlayerScreen.LIBRARY_SETTINGS -> musicNote
-                                        PlayerScreen.APPEARANCE -> Icons.Filled.Settings
-                                        else -> null
-                                    }
-                                    SettingsLink(label, subtitle, icon) { navigate(target) }
-                                }
-                            }
+                    SettingsSection(heading, separatorInset = SettingsTileInset) {
+                        for (entry in rows) row(entry.target) {
+                            SettingsLink(entry.label, entry.note, entry.icon, entry.tile, entry.value) { navigate(entry.target) }
                         }
                     }
                 }
+                if (updatesEnabled && (query.isEmpty() || "check for updates software".contains(query, ignoreCase = true)))
+                    item(key = "updates") { UpdateSettingsSection(installedVersion, installedPackage.versionName.orEmpty()) }
                 item(key = "public-repository") {
                     Box(Modifier.fillMaxWidth().padding(top = 8.dp), contentAlignment = Alignment.Center) {
                         TextButton(
@@ -1264,192 +1547,261 @@ class MainActivity : ComponentActivity() {
                 }
             }
             if (page == PlayerScreen.AUDIO_OUTPUT) {
-                item { SettingsCard("Check your DAC") {
-                    Text("Direct USB sends music to your DAC and checks its volume before playback.", color = muted)
-                    Text(message, color = EvannaDesign.colorScheme.primary)
-                    OutlinedButton(onClick = ::refreshDevices, modifier = Modifier.heightIn(min = 48.dp)) { Text("Refresh devices") }
-                    if (devices.isEmpty()) Text("No USB audio device found. Connect your DAC, then refresh.")
-                    for (state in devices) Row(verticalAlignment = Alignment.CenterVertically) {
-                        RadioButton(
-                            selected = selectedId == state.device.deviceId,
-                            onClick = { selectedId = state.device.deviceId },
-                            enabled = pending == null,
-                            modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp).semantics {
-                                contentDescription = "Select USB audio connection ${state.device.deviceId}"
-                            },
-                        )
-                        Column(Modifier.weight(1f).padding(start = 8.dp)) {
-                            Text(state.device.dacIdentity().displayName, style = EvannaDesign.typography.titleSmall)
-                            Text("VID %04X · PID %04X".format(state.device.vendorId, state.device.productId), style = EvannaDesign.typography.bodySmall, color = muted)
-                            Text("Connection ${state.device.deviceId}", style = EvannaDesign.typography.bodySmall, color = muted)
-                            Text(if (state.permitted) "Access allowed" else "Access needed", style = EvannaDesign.typography.bodySmall)
+                item(key = "network-speakers") {
+                    SettingsSection("Network speakers") {
+                        row { SettingsCell { com.evanna.player.casting.RendererPicker(mediaController) } }
+                    }
+                }
+                item(key = "dac") {
+                    SettingsSection("Check your DAC", footer = "Direct USB sends music to your DAC and checks its volume before playback.",
+                        choices = true) {
+                        row("status") { SettingsCell { Text(message, style = RowTitleStyle) } }
+                        if (suggestAndroidAudio(outputRoute, usbDrops, dacProfileKey, keptDirectUsb)) {
+                            row("drops") { SettingsCell {
+                                Text("This phone's USB lost ${usbDrops?.second} packets of sound, which can sound like slight distortion. " +
+                                    "Android audio may sound cleaner on this phone${if (androidBitPerfect) "." else ", but it converts the audio."}",
+                                    style = EvannaDesign.typography.bodyMedium)
+                            } }
+                            row("drops-android") {
+                                ActionRow("Use Android audio", enabled = mediaController != null) { selectAndroidOutput(androidBitPerfect) }
+                            }
+                            row("drops-keep") { ActionRow("Keep Direct USB", onClick = ::keepDirectUsb) }
+                        }
+                        row("refresh") { ActionRow("Refresh devices", onClick = ::refreshDevices) }
+                        if (devices.isEmpty()) row("none") { SettingsCell {
+                            Text("No USB audio device found. Connect your DAC, then refresh.", style = RowNoteStyle, color = muted)
+                        } }
+                        for (state in devices) row(state.device.deviceId) {
+                            CheckRow(state.device.dacIdentity().displayName, selectedId == state.device.deviceId, enabled = pending == null,
+                                note = "VID %04X · PID %04X".format(state.device.vendorId, state.device.productId),
+                                extra = listOf("Connection ${state.device.deviceId}", if (state.permitted) "Access allowed" else "Access needed"),
+                            ) { selectedId = state.device.deviceId }
+                        }
+                        row("access") {
+                            ActionRow(if (pending != null) "Waiting for access…" else "Allow USB access",
+                                enabled = selectedId != null && pending == null, onClick = ::requestAccess)
+                        }
+                        row("use") {
+                            ActionRow(if (activeDacId != null && activeDacId == selectedId) "DAC selected" else "Use DAC",
+                                enabled = mediaController != null && !playing && devices.any { it.device.deviceId == selectedId && it.permitted } &&
+                                    activeDacId != selectedId, onClick = ::checkPlaybackReadiness)
                         }
                     }
-                    Button(
-                        onClick = ::requestAccess,
-                        enabled = selectedId != null && pending == null,
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                    ) { Text(if (pending != null) "Waiting for access…" else "Allow USB access") }
-                    Button(onClick=::checkPlaybackReadiness,enabled=mediaController!=null && !playing &&
-                        devices.any {it.device.deviceId==selectedId && it.permitted} && activeDacId!=selectedId,
-                        modifier=Modifier.fillMaxWidth().heightIn(min=48.dp)) {Text(if(activeDacId!=null && activeDacId==selectedId)"DAC selected" else "Use DAC")}
-                    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text("Connect and play when plugged in", style = EvannaDesign.typography.titleSmall)
-                            Text("Resume your queue at the saved starting volume on a known DAC. New DACs ask first.",
-                                style = EvannaDesign.typography.bodySmall, color = muted)
+                }
+                item(key = "auto-connect") {
+                    SettingsSection(footer = "Resume your queue at the saved starting volume on a known DAC. New DACs ask first.") {
+                        row { SwitchRow("Connect and play when plugged in", checked = autoConnectEnabled, onChange = ::chooseAutoConnect) }
+                    }
+                }
+                item(key = "route") {
+                    val notes = listOfNotNull(
+                        when (outputRoute) {
+                            "ANDROID" -> "Android audio uses system volume and may change the audio."
+                            "DIRECT_USB" -> "Direct USB uses DAC volume and bypasses Android's mixer."
+                            EvannaPlayer.DLNA_ROUTE -> "The network speaker decodes and plays the track."
+                            else -> "No output selected"
+                        },
+                        // Shown only on Android 14+ when a USB output lists a bit-perfect mixer; never chosen automatically.
+                        if (androidBitPerfect) "Android bit-perfect plays supported integer audio unchanged through Android's USB mixer. " +
+                            "System volume leaves samples unchanged. Hardware verification is pending." else null,
+                        "Close output clears the saved queue.",
+                    )
+                    SettingsSection("Playback route", footer = notes.joinToString("\n\n")) {
+                        row("message") { SettingsCell { Text(playbackMessage, style = RowTitleStyle) } }
+                        row("android") { ActionRow("Use Android audio", enabled = mediaController != null) { selectAndroidOutput() } }
+                        if (androidBitPerfect) row("bit-perfect") {
+                            ActionRow("Use Android bit-perfect (Android 14+)", enabled = mediaController != null) { selectAndroidOutput(true) }
                         }
-                        Switch(checked = autoConnectEnabled, onCheckedChange = ::chooseAutoConnect,
-                            modifier = Modifier.padding(start = 12.dp).semantics { contentDescription = "Connect and play when a DAC is plugged in" })
+                        row("close") { ActionRow("Close output", enabled = mediaController != null, destructive = true) { mediaController?.stop() } }
                     }
-                } }
-                item { SettingsCard("Playback route") {
-                    Text(playbackMessage)
-                    Text(when (outputRoute) {
-                        "ANDROID" -> "Android audio uses system volume and may change the audio."
-                        "DIRECT_USB" -> "Direct USB uses DAC volume and bypasses Android's mixer."
-                        else -> "No output selected"
-                    }, style = EvannaDesign.typography.bodySmall)
-                    OutlinedButton(onClick = ::selectAndroidOutput, enabled = mediaController != null,
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Use Android audio") }
-                    // Shown only on Android 14+ when a USB output lists a bit-perfect mixer; never chosen automatically.
-                    if (androidBitPerfect) {
-                        OutlinedButton(onClick = { selectAndroidOutput(true) }, enabled = mediaController != null,
-                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Use Android bit-perfect (Android 14+)") }
-                        Text("Plays supported integer audio unchanged through Android's USB mixer. System volume leaves samples unchanged. Hardware verification is pending.",
-                            style = EvannaDesign.typography.bodySmall)
-                    }
-                    OutlinedButton(onClick = { mediaController?.stop() }, enabled = mediaController != null,
-                        modifier = Modifier.heightIn(min = 48.dp)) { Text("Close output") }
-                    Text("Close output clears the saved queue.", style = EvannaDesign.typography.bodySmall, color = muted)
-                } }
-                item { SettingsCard("USB playback mode") {
-                    // Same row shape as Max output rate below: the whole row is the 48 dp target.
-                    for (policy in UsbPlaybackPolicy.entries) Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                        .selectable(selected = usbPolicy == policy, enabled = mediaController != null && !modeChanging,
-                            role = Role.RadioButton, onClick = { chooseUsbPolicy(policy) }),
-                        verticalAlignment = Alignment.CenterVertically) {
-                        RadioButton(selected = usbPolicy == policy, onClick = null, enabled = mediaController != null && !modeChanging)
-                        Text(if (policy == UsbPlaybackPolicy.STRICT) "Strict USB" else "Compatibility USB")
-                    }
-                    Text("Strict USB plays audio only when it can stay unchanged. Compatibility USB converts audio when needed. After changing modes, press Play to resume.", style = EvannaDesign.typography.bodySmall, color = muted)
-                    Text(dacProfileName?.let {"Saved DAC: $it"} ?: "Select a DAC to set its volume and rate.",style=EvannaDesign.typography.titleSmall)
-                    key(profile) {
-                        Text("Max output rate",style=EvannaDesign.typography.titleMedium)
-                        for(rate in listOf<Int?>(null,48000,96000,192000))Row(Modifier.fillMaxWidth().heightIn(min=48.dp)
-                            .selectable(selected=maxUsbRate==rate,enabled=mediaController!=null && profile!=null && !modeChanging,
-                                role=Role.RadioButton,onClick={chooseMaxUsbRate(rate,profile)})
-                            .semantics {contentDescription=if(rate==null)"Follow song rate" else "USB max rate ${rate/1000} kHz"},
-                            verticalAlignment=Alignment.CenterVertically) {
-                            RadioButton(selected=maxUsbRate==rate,onClick=null,enabled=mediaController!=null && profile!=null && !modeChanging)
-                            Text(if(rate==null)"Song rate" else "${rate/1000} kHz")
+                }
+                item(key = "mode") {
+                    SettingsSection("USB playback mode", choices = true, footer = "Strict USB plays audio only when it can stay unchanged. " +
+                        "Compatibility USB converts audio when needed. After changing modes, press Play to resume.") {
+                        for (policy in UsbPlaybackPolicy.entries) row(policy) {
+                            CheckRow(if (policy == UsbPlaybackPolicy.STRICT) "Strict USB" else "Compatibility USB", usbPolicy == policy,
+                                enabled = mediaController != null && !modeChanging) { chooseUsbPolicy(policy) }
                         }
                     }
-                    Text("Limits the sample rate for this DAC. In Compatibility USB, higher rates can be converted. Press Play after changing the limit.",style=EvannaDesign.typography.bodySmall,color=muted)
-                } }
-                item(key="start:$profile") { SettingsCard("USB starting volume") {
+                }
+                item(key = "rate:$profile") {
+                    SettingsSection("Max output rate", choices = true,
+                        footer = (dacProfileName?.let { "Saved DAC: $it. " } ?: "Select a DAC to set its volume and rate. ") +
+                            "Limits the sample rate for this DAC. In Compatibility USB, higher rates can be converted. Press Play after changing the limit.") {
+                        for (rate in listOf<Int?>(null, 48000, 96000, 192000)) row(rate ?: 0) {
+                            CheckRow(if (rate == null) "Song rate" else "${rate / 1000} kHz", maxUsbRate == rate,
+                                enabled = mediaController != null && profile != null && !modeChanging) { chooseMaxUsbRate(rate, profile) }
+                        }
+                    }
+                }
+                item(key = "start:$profile") {
                     var draft by remember(startVolumeDb) { mutableFloatStateOf(startVolumeDb) }
-                    Text("${draft.toInt()} dB", style = EvannaDesign.typography.titleMedium)
-                    Slider(value = draft, onValueChange = { draft = it.roundToInt().toFloat() }, onValueChangeFinished = { chooseUsbVolumeSetting(PlaybackService.SET_USB_START_VOLUME,draft,profile) { draft = startVolumeDb } },
-                        valueRange = USB_START_VOLUME_MIN_DB..0f, enabled = mediaController != null && profile!=null,
-                        modifier = Modifier.fillMaxWidth().semantics { contentDescription = "USB starting volume" })
-                    Text("Sets the DAC volume when you connect, up to the Max USB volume.",
-                        style = EvannaDesign.typography.bodySmall, color = muted)
-                } }
-                item(key="limit:$profile") { SettingsCard("Max USB volume") {
-                    var draft by remember(volumeLimitDb) {mutableFloatStateOf(volumeLimitDb)}
-                    Text("${draft.toInt()} dB maximum",style=EvannaDesign.typography.titleMedium)
-                    Slider(value=draft,onValueChange={draft=it.roundToInt().toFloat()},onValueChangeFinished={
-                        chooseUsbVolumeSetting(PlaybackService.SET_USB_VOLUME_LIMIT,draft,profile) {draft=volumeLimitDb}
-                    },valueRange=USB_START_VOLUME_MIN_DB..0f,enabled=mediaController!=null && profile!=null,
-                        modifier=Modifier.fillMaxWidth().semantics {contentDescription="Max USB volume"})
-                    Text("Caps the starting volume and USB volume controls. Playback stops if the DAC can't lower its volume to the limit.",
-                        style=EvannaDesign.typography.bodySmall,color=muted)
-                } }
-                item(key="step:$profile") { SettingsCard("USB volume step") {
-                    // Chips keep a 48 dp touch area and wrap when the labels need more space.
-                    FlowRow(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                        for(step in listOf(0.5f,1f,2f,3f))FilterChip(selected=usbKeyStepDb==step,
-                            onClick={chooseUsbVolumeSetting(PlaybackService.SET_USB_KEY_STEP,step,profile) {}},enabled=mediaController!=null && profile!=null,
-                            label={Text("${step.toString().removeSuffix(".0")} dB")})
+                    SettingsSection("USB starting volume", footer = "Sets the DAC volume when you connect, up to the Max USB volume.") {
+                        row { SettingsSliderCell(draft, USB_START_VOLUME_MIN_DB..0f, "${draft.toInt()} dB", "USB starting volume",
+                            enabled = mediaController != null && profile != null, onChange = { draft = it.roundToInt().toFloat() }) {
+                            chooseUsbVolumeSetting(PlaybackService.SET_USB_START_VOLUME, draft, profile) { draft = startVolumeDb }
+                        } }
                     }
-                    Text("Sets how much the USB volume changes per press. Your DAC determines the exact step.",style=EvannaDesign.typography.bodySmall,color=muted)
-                } }
-                item(key="leveling:$profile") {SettingsCard("Volume leveling") {
-                    FlowRow(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                        for(mode in com.evanna.player.loudness.LevelingMode.entries)FilterChip(selected=levelingMode==mode,
-                            onClick={chooseLevelingMode(mode,profile)},enabled=mediaController!=null && profile!=null && !modeChanging,
-                            label={Text(mode.name.lowercase().replaceFirstChar {it.uppercase()})})
+                }
+                item(key = "limit:$profile") {
+                    var draft by remember(volumeLimitDb) { mutableFloatStateOf(volumeLimitDb) }
+                    SettingsSection("Max USB volume", footer = "Caps the starting volume and USB volume controls. " +
+                        "Playback stops if the DAC can't lower its volume to the limit.") {
+                        row { SettingsSliderCell(draft, USB_START_VOLUME_MIN_DB..0f, "${draft.toInt()} dB", "Max USB volume",
+                            enabled = mediaController != null && profile != null, onChange = { draft = it.roundToInt().toFloat() }) {
+                            chooseUsbVolumeSetting(PlaybackService.SET_USB_VOLUME_LIMIT, draft, profile) { draft = volumeLimitDb }
+                        } }
                     }
-                    Text("Evens out loudness in Direct USB using DAC volume, up to the Max USB volume. Press Play after changing modes.",style=EvannaDesign.typography.bodySmall,color=muted)
-                    Text("Evanna measures untagged albums offline. New measurements apply the next time you start playback.",style=EvannaDesign.typography.bodySmall,color=muted)
-                    com.evanna.player.loudness.LoudnessAnalysisControls()
-                }}
-                item(key="crossfeed:$profile") {SettingsCard("Crossfeed") {
-                    FlowRow(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                        for(level in com.evanna.player.equalizer.Crossfeed.entries)FilterChip(selected=crossfeed==level,
-                            onClick={chooseCrossfeed(level,profile)},enabled=mediaController!=null && profile!=null && !modeChanging,
-                            label={Text(level.label)})
+                }
+                item(key = "step:$profile") {
+                    val steps = listOf(0.5f, 1f, 2f, 3f)
+                    SettingsSection("USB volume step", footer = "Sets how much the USB volume changes per press. Your DAC determines the exact step.") {
+                        row { SettingsCell(vertical = 4.dp) {
+                            SingleChoiceSegmentedButtonRow(steps.map { "${it.toString().removeSuffix(".0")} dB" }, steps.indexOf(usbKeyStepDb),
+                                { chooseUsbVolumeSetting(PlaybackService.SET_USB_KEY_STEP, steps[it], profile) {} },
+                                enabled = mediaController != null && profile != null)
+                        } }
                     }
-                    Text("Blends left and right slightly for a softer stereo effect in headphones. Direct USB only. Strict USB asks before changing the audio. Press Play after changing the setting.",
-                        style=EvannaDesign.typography.bodySmall,color=muted)
-                }}
+                }
+                item(key = "leveling:$profile") {
+                    val modes = com.evanna.player.loudness.LevelingMode.entries
+                    SettingsSection("Volume leveling", footer = "Evens out loudness in Direct USB using DAC volume, up to the Max USB volume. " +
+                        "Press Play after changing modes.\n\nEvanna measures untagged albums offline. New measurements apply the next time you start playback.") {
+                        row { SettingsCell(vertical = 4.dp) {
+                            SingleChoiceSegmentedButtonRow(modes.map { mode -> mode.name.lowercase().replaceFirstChar { it.uppercase() } },
+                                modes.indexOf(levelingMode), { chooseLevelingMode(modes[it], profile) },
+                                enabled = mediaController != null && profile != null && !modeChanging)
+                        } }
+                    }
+                }
+                item(key = "loudness") { com.evanna.player.loudness.LoudnessAnalysisControls() }
+                item(key = "crossfeed:$profile") {
+                    val levels = com.evanna.player.equalizer.Crossfeed.entries
+                    SettingsSection("Crossfeed", footer = "Blends left and right slightly for a softer stereo effect in headphones. Direct USB only. " +
+                        "Strict USB plays it too, like the EQ; Sound path then shows the song as changed. Press Play after changing the setting.") {
+                        row { SettingsCell(vertical = 4.dp) {
+                            SingleChoiceSegmentedButtonRow(levels.map { it.label }, levels.indexOf(crossfeed), { chooseCrossfeed(levels[it], profile) },
+                                enabled = mediaController != null && profile != null && !modeChanging)
+                        } }
+                    }
+                }
             }
-            if (page == PlayerScreen.LIBRARY_SETTINGS) item { SettingsCard("Local music") {
-                SettingsLink("Manage music folders") { showMusicFolders = true }
-                SettingsLink("Open music library") { selectTab(PlayerScreen.LIBRARY) }
-                OutlinedButton(onClick = { filePicker.launch(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                    addCategory(Intent.CATEGORY_OPENABLE); type = "audio/*"; putExtra(Intent.EXTRA_LOCAL_ONLY, true)
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
-                }) }, enabled = mediaController != null, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Choose local file") }
-            } }
-            if (page == PlayerScreen.APPEARANCE) item { SettingsCard("Look") {
-                for (choice in EvannaLook.entries) Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                    .selectable(selected = look == choice, role = Role.RadioButton, onClick = { chooseLook(choice) }),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    RadioButton(selected = look == choice, onClick = null)
-                    Text(choice.label, modifier = Modifier.padding(start = 12.dp))
+            if (page == PlayerScreen.LIBRARY_SETTINGS) item {
+                SettingsSection("Local music") {
+                    row { SettingsLink("Manage music folders") { showMusicFolders = true } }
+                    row { SettingsLink("Open music library") { selectTab(PlayerScreen.LIBRARY) } }
+                    row { ActionRow("Choose local file", enabled = mediaController != null) {
+                        filePicker.launch(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE); type = "audio/*"; putExtra(Intent.EXTRA_LOCAL_ONLY, true)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+                        })
+                    } }
                 }
-                Text("Sets the app's colours and shapes.",
-                    style = EvannaDesign.typography.bodySmall, color = muted)
-            } }
-            if (page == PlayerScreen.APPEARANCE) item { SettingsCard("Start page") {
-                Column(Modifier.selectableGroup()) {
-                    for (choice in startPages) Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                        .selectable(selected = startPage == choice, role = Role.RadioButton, onClick = {
-                            startPage = choice
-                            getSharedPreferences(UI_SETTINGS, MODE_PRIVATE).edit()
-                                .putString(START_PAGE_PREFERENCE, choice.name).apply()
-                        }), verticalAlignment = Alignment.CenterVertically) {
-                        RadioButton(selected = startPage == choice, onClick = null)
-                        Text(if (choice == PlayerScreen.CAROUSEL) "Carousel" else "Library", modifier = Modifier.padding(start = 12.dp))
+            }
+            if (page == PlayerScreen.LIBRARY_SETTINGS) item(key = "lyrics") {
+                SettingsSection("Lyrics", footer = "Songs with no lyrics of their own, and no .lrc file beside them, are looked up on " +
+                    "LRCLIB (lrclib.net) when Now Playing shows them. Evanna sends the title, artist, album and length. Lyrics it " +
+                    "finds are saved as a .lrc file beside the song, so the next time needs no internet. Without this, the " +
+                    "Lyrics page still has a Find lyrics online button.") {
+                    row { SwitchRow("Find missing lyrics online", checked = autoFindLyrics) { on ->
+                        autoFindLyrics = on
+                        getSharedPreferences(UI_SETTINGS, MODE_PRIVATE).edit().putBoolean(FIND_LYRICS_ONLINE_PREFERENCE, on).apply()
+                    } }
+                }
+            }
+            if (page == PlayerScreen.APPEARANCE) {
+                item(key = "look") {
+                    SettingsSection("Look", footer = "Sets the app's colours and shapes.", choices = true) {
+                        for (choice in EvannaLook.entries) row(choice) { CheckRow(choice.label, look == choice) { chooseLook(choice) } }
                     }
                 }
-                Text("Opens on the next app launch.", style = EvannaDesign.typography.bodySmall, color = muted)
-            } }
-            if (page == PlayerScreen.APPEARANCE) item { SettingsCard("Animation speed") {
-                Column(Modifier.selectableGroup()) {
-                    for (choice in AnimationSpeed.entries) {
-                        val selected = motionScale.speed == choice
-                        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                            .selectable(selected = selected, role = Role.RadioButton, onClick = {
-                                motionScale.speed = choice
-                                getSharedPreferences(UI_SETTINGS, MODE_PRIVATE).edit()
-                                    .putString(ANIMATION_SPEED_PREFERENCE, choice.name).apply()
-                            }), verticalAlignment = Alignment.CenterVertically) {
-                            RadioButton(selected = selected, onClick = null)
-                            Text(choice.label, modifier = Modifier.padding(start = 12.dp))
+                item(key = "glass") {
+                    val tier = glassTier(Build.VERSION.SDK_INT, liquidGlass, reduceTransparency)
+                    SettingsSection(footer = when {
+                        increaseContrast -> "Controls are drawn solid, with a clear edge."
+                        tier == GlassTier.FULL -> "This phone shows full glass: blur and a bent edge."
+                        tier == GlassTier.BLUR -> "This phone shows blurred glass. The bent edge needs Android 13."
+                        tier == GlassTier.FROSTED && !reduceTransparency && liquidGlass -> "This phone shows frosted glass. Live blur needs Android 12."
+                        else -> "Controls are drawn solid."
+                    }) {
+                        row { SwitchRow("Liquid glass", "See-through tab bar and mini player.", liquidGlass) { on ->
+                            liquidGlass = on
+                            getSharedPreferences(UI_SETTINGS, MODE_PRIVATE).edit().putBoolean(GLASS_PREFERENCE, on).apply()
+                        } }
+                        row { SwitchRow("Reduce transparency", "Keeps the glass frosted and solid behind text.", reduceTransparency,
+                            enabled = liquidGlass) { on ->
+                            reduceTransparency = on
+                            getSharedPreferences(UI_SETTINGS, MODE_PRIVATE).edit().putBoolean(REDUCE_TRANSPARENCY_PREFERENCE, on).apply()
+                        } }
+                        row { SwitchRow("Increase contrast", "Solid black or white controls with a clear edge.", increaseContrast) { on ->
+                            increaseContrast = on
+                            getSharedPreferences(UI_SETTINGS, MODE_PRIVATE).edit().putBoolean(INCREASE_CONTRAST_PREFERENCE, on).apply()
+                        } }
+                    }
+                }
+                item(key = "cover") {
+                    SettingsSection("Now Playing cover", footer = "Card shows the cover in a frame. " +
+                        "Full cover fills the top of the screen with it.", choices = true) {
+                        for (choice in CoverStyle.entries) row(choice) {
+                            CheckRow(choice.label, coverStyle == choice) {
+                                coverStyle = choice
+                                getSharedPreferences(UI_SETTINGS, MODE_PRIVATE).edit().putString(COVER_STYLE_PREFERENCE, choice.name).apply()
+                            }
                         }
                     }
                 }
-            } }
+                item(key = "sideways") {
+                    SettingsSection("Now Playing on its side", footer = "Details and disc shows the album's facts and a turning disc. " +
+                        "Cover and controls keeps the upright screen's layout.", choices = true) {
+                        for (choice in SidewaysStyle.entries) row(choice) {
+                            CheckRow(choice.label, sidewaysStyle == choice) {
+                                sidewaysStyle = choice
+                                getSharedPreferences(UI_SETTINGS, MODE_PRIVATE).edit().putString(SIDEWAYS_STYLE_PREFERENCE, choice.name).apply()
+                            }
+                        }
+                    }
+                }
+                item(key = "full-screen") {
+                    SettingsSection(footer = "On its side, Now Playing and Carousel hide the clock and the home line. " +
+                        "Swipe in from an edge to see them.") {
+                        row { SwitchRow("Full screen on its side", checked = fullScreenSideways) { on ->
+                            fullScreenSideways = on
+                            getSharedPreferences(UI_SETTINGS, MODE_PRIVATE).edit().putBoolean(FULL_SCREEN_SIDEWAYS_PREFERENCE, on).apply()
+                        } }
+                    }
+                }
+                item(key = "start") {
+                    SettingsSection("Start page", footer = "Opens on the next app launch.", choices = true) {
+                        for (choice in startPages) row(choice) {
+                            CheckRow(if (choice == PlayerScreen.CAROUSEL) "Carousel" else "Library", startPage == choice) {
+                                startPage = choice
+                                getSharedPreferences(UI_SETTINGS, MODE_PRIVATE).edit().putString(START_PAGE_PREFERENCE, choice.name).apply()
+                            }
+                        }
+                    }
+                }
+                item(key = "speed") {
+                    SettingsSection("Animation speed", choices = true) {
+                        for (choice in AnimationSpeed.entries) row(choice) {
+                            CheckRow(choice.label, motionScale.speed == choice) {
+                                motionScale.speed = choice
+                                getSharedPreferences(UI_SETTINGS, MODE_PRIVATE).edit().putString(ANIMATION_SPEED_PREFERENCE, choice.name).apply()
+                            }
+                        }
+                    }
+                }
+            }
             if (page == PlayerScreen.SETTINGS_TOOLS) {
-                item { SettingsCard("Signal status") { Text(signalStatus, style = EvannaDesign.typography.bodySmall, color = muted) } }
-                item { SettingsCard("App tools") {
-                    SettingsLink("Diagnostics and crash reports") { navigate(PlayerScreen.DIAGNOSTICS) }
-                    SettingsLink("Check a local audio file") { navigate(PlayerScreen.DECODE) }
-                    SettingsLink("Open-source notices", onClick = onNotices)
-                } }
+                item(key = "signal") {
+                    SettingsSection("Signal status") { row { SettingsCell { Text(signalStatus, style = EvannaDesign.typography.bodyMedium) } } }
+                }
+                item(key = "tools") {
+                    SettingsSection("App tools") {
+                        row { SettingsLink("Diagnostics and crash reports") { navigate(PlayerScreen.DIAGNOSTICS) } }
+                        row { SettingsLink("Check a local audio file") { navigate(PlayerScreen.DECODE) } }
+                        row { SettingsLink("Open-source notices", onClick = onNotices) }
+                    }
+                }
             }
         }
         if (page == PlayerScreen.LIBRARY_SETTINGS && showMusicFolders) MusicFoldersDialog { showMusicFolders = false }
@@ -1475,12 +1827,23 @@ class MainActivity : ComponentActivity() {
 }
 
 private data class DeviceState(val device: UsbDevice, val permitted: Boolean)
+/** A row on the main Settings page: a [note] under the label or a [value] at the end, and its icon tile. */
+private class SettingsEntry(val label: String, val note: String?, val value: String?, val target: PlayerScreen,
+    val icon: androidx.compose.ui.graphics.vector.ImageVector, val tile: Color) {
+    fun matches(query: String) = listOfNotNull(label, note, value).any { it.contains(query, ignoreCase = true) }
+}
+/** How far above the mini player a list fades out. Lists end 24 dp above the dock, so their last row stays clear. */
+private val FloorFade = 32.dp
 private data class LicenseFile(val title: String, val asset: String, val source: String? = null)
 private val licenseFiles = listOf(
     LicenseFile("Evanna · GPL 3.0", "licenses/Evanna-GPL-3.0.txt"),
+    LicenseFile("SMB encryption · Bouncy Castle", "licenses/Bouncy-Castle.txt", "https://www.bouncycastle.org/about/license/"),
+    LicenseFile("MBassador · MIT", "licenses/MBassador-MIT.txt", "https://github.com/bennidi/mbassador"),
+    LicenseFile("SLF4J · MIT", "licenses/SLF4J-MIT.txt", "https://github.com/qos-ch/slf4j"),
     LicenseFile("libebur128 · MIT", "licenses/libebur128-MIT.txt", "https://github.com/jiixyj/libebur128/tree/67b33abe1558160ed76ada1322329b0e9e058b02"),
     LicenseFile("libebur128 queue · BSD 3-Clause", "licenses/libebur128-queue-BSD-3-Clause.txt"),
     LicenseFile("C++ runtime · LLVM notices", "licenses/NDK-libcxx.txt", "https://developer.android.com/ndk/downloads"),
+    LicenseFile("Georgia-ReBORN badges and disc · MIT", "licenses/Georgia-ReBORN-MIT.txt", "https://github.com/TT-ReBORN/Georgia-ReBORN"),
     LicenseFile("Components and attribution", "third-party-notices.txt"),
     LicenseFile("Apache License 2.0", "licenses/Apache-2.0.txt", "https://github.com/devang-altf4/truesample-player/tree/cf23a00030cd2d27c91f667737f0ca9aa30256a4/usbaudio"),
     LicenseFile("libusb · LGPL 2.1", "licenses/LGPL-2.1.txt", "https://github.com/libusb/libusb/tree/v1.0.29"),

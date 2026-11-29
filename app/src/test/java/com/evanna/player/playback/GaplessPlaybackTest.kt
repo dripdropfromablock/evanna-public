@@ -10,6 +10,64 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 class GaplessPlaybackTest {
+    @Test fun pauseAndQueueRemovalCancelInFlightNetworkPreparation() = runBlocking {
+        for (remove in listOf(false, true)) {
+            val started = CountDownLatch(1)
+            val cancelled = CountDownLatch(1)
+            val firstWrite = java.util.concurrent.atomic.AtomicBoolean(true)
+            val output = Output().apply {
+                writeAction = { if (firstWrite.getAndSet(false)) check(cancelled.await(4, TimeUnit.SECONDS)) }
+            }
+            val owner = UsbSessionOwner(UsbPlaybackController { output }, Focus())
+            val ref = com.evanna.player.sources.SourceReference("a0000000-0000-0000-0000-000000000000",
+                "b0000000-0000-0000-0000-000000000000")
+            try {
+                assertTrue(owner.enqueue(source("Current", listOf(256, 768))))
+                assertTrue(owner.enqueue(source("Successor", listOf(512)).copy(sourceRef = ref,
+                    prepareGapless = { cancel ->
+                        cancel.watch { cancelled.countDown() }
+                        started.countDown()
+                        check(cancelled.await(4, TimeUnit.SECONDS))
+                        cancel.checkActive()
+                        error("Cancelled preparation cannot return a track")
+                    })))
+                assertTrue(owner.open(7))
+                assertTrue(owner.play())
+                assertTrue(started.await(4, TimeUnit.SECONDS))
+                if (remove) {
+                    assertTrue(owner.removeQueue(owner.queue.value.items.last().id))
+                    assertEquals(1, owner.queue.value.items.size)
+                } else {
+                    assertTrue(owner.pause())
+                    assertEquals(UsbPlaybackState.PAUSED, owner.snapshot.value.state)
+                }
+                assertTrue(cancelled.await(1, TimeUnit.SECONDS))
+                assertFalse(output.samples.contains(512))
+            } finally { owner.close() }
+        }
+    }
+
+    @Test fun aRemoteSuccessorIsOpenedOnlyAfterTheLocalTrackDrains()=runBlocking {
+        val output=Output()
+        val owner=UsbSessionOwner(UsbPlaybackController {output},Focus())
+        val ref=com.evanna.player.sources.SourceReference("a0000000-0000-0000-0000-000000000000","b0000000-0000-0000-0000-000000000000")
+        var remoteOpens=0
+        val remote=source("Remote",listOf(512))
+        try {
+            owner.enqueue(source("Local",listOf(256)))
+            owner.enqueue(remote.copy(sourceRef=ref,prepare={remoteOpens++;remote.create()},create={error("Unexpected gapless network open")}))
+            assertTrue(owner.open(7));assertTrue(owner.play())
+            val first=withTimeout(5000){owner.snapshot.first {it.state in listOf(UsbPlaybackState.ENDED,UsbPlaybackState.ERROR)}}
+            assertEquals(UsbPlaybackState.ENDED,first.state)
+            assertEquals(0,remoteOpens)
+            assertEquals(listOf(256),output.samples)
+            assertTrue(owner.onPlaybackState(first))
+            withTimeout(5000){owner.snapshot.first {it.generation!=first.generation && it.state==UsbPlaybackState.ENDED}}
+            assertEquals(1,remoteOpens)
+            assertEquals(listOf(256,512),output.samples)
+            assertEquals(2,output.starts)
+        }finally {owner.close()}
+    }
     @Test fun switchingABoundaryTimerToMinutesClearsTheContinuousPcmBarrier() = runBlocking {
         for (mode in listOf(SleepMode.SONG, SleepMode.ALBUM)) {
             val entered = CountDownLatch(1); val release = CountDownLatch(1)
@@ -131,7 +189,6 @@ class GaplessPlaybackTest {
         val levelingOffsets=mutableListOf<Float>()
         var writeAction: () -> Unit = {}
         override fun setLevelingOffsetDb(db:Float):Boolean {levelingOffsets+=db;return true}
-        override fun setEqualizer(bands:List<EqBand>,preampDb:Float)=Unit
         override fun plan(source:PcmFormat)=PlaybackPlan(source.sampleRate,dacBits,false,dacBits>=source.significantBits)
         override fun prepareVolume()=true
         override fun start(source:PcmFormat):StreamInfo{starts++;sent=0;stopped=CountDownLatch(1);return StreamInfo(source.sampleRate,source.significantBits,2,DacFormat(1,1,1,2,(dacBits+7)/8,dacBits,DacFormat.SyncType.SYNC,512,listOf(source.sampleRate),source.sampleRate,source.sampleRate),source.sampleRate,source.sampleRate,dacBits>=source.significantBits,false)}

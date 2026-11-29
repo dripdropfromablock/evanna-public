@@ -6,6 +6,8 @@ import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import com.evanna.player.decoder.MusicTags
+import com.evanna.player.metadata.MusicTagSource
+import com.evanna.player.metadata.TagFileStatus
 import com.evanna.player.user.PlaylistEntry
 import com.evanna.player.user.PlaylistFile
 import java.io.File
@@ -21,12 +23,17 @@ internal data class LibrarySong(val id: String, val uri: String, val title: Stri
 internal data class LibraryPage(val roots: List<LibraryRoot>, val songs: List<LibrarySong>, val total: Int)
 internal data class LibraryQueueWindow(val songs: List<LibrarySong>, val startIndex: Int, val truncated: Boolean)
 internal enum class LibraryGroupKind { ALBUM, ARTIST, GENRE, COMPOSER, FOLDER }
-internal data class AlbumIdentity(val title: String?, val albumArtist: String?) {
-    val key get() = "album:${title?.let { "${it.length}:$it" } ?: "-"}:${albumArtist?.let { "${it.length}:$it" } ?: "-"}"
+internal data class AlbumIdentity(val title: String?, val albumArtist: String?, val edition: String? = null) {
+    val key get() = "album:${title?.let { "${it.length}:$it" } ?: "-"}:${albumArtist?.let { "${it.length}:$it" } ?: "-"}" +
+        edition?.let { ":$it" }.orEmpty()
+
+    fun filter() = LibraryFilter(kind = LibraryGroupKind.ALBUM, value = title, albumArtist = albumArtist, edition = edition)
 }
+
+internal data class AlbumEdition(val album: AlbumIdentity, val folder: String, val year: Int?, val format: String?)
 internal data class AlbumSummary(val displayArtist: String?, val year: Int?, val multipleDiscs: Boolean)
 internal data class LibraryFilter(val search: String = "", val kind: LibraryGroupKind? = null, val value: String? = null,
-    val albumArtist: String? = null,val sort:LibrarySort=LibrarySort.TITLE)
+    val albumArtist: String? = null,val sort:LibrarySort=LibrarySort.TITLE, val edition: String? = null)
 internal data class LibraryGroup(val value: String?, val count: Int, val artist: String? = null, val albumArtist: String? = null,val year:Int?=null)
 internal data class LibraryGroupPage(val groups: List<LibraryGroup>, val total: Int)
 internal data class ArtworkSource(val uri: String, val key: String, val available: Boolean)
@@ -116,13 +123,35 @@ internal class LibraryDatabase(context: Context, name: String = "library.db",pri
         val total = db.rawQuery("SELECT COUNT(*) FROM tracks t WHERE $where", arguments.toTypedArray()).use { it.moveToFirst(); it.getInt(0) }
         return LibraryPage(roots(), songs, total)
     }
-    private fun songQuery(filter: LibraryFilter): String {
-        val (where, _) = matching(filter)
+    fun musicTagSources(filter: LibraryFilter = LibraryFilter(), songId: String? = null): List<MusicTagSource> =
+        readableDatabase.rawQuery(
+            songQuery(filter, includeTagSources = true, songId = songId),
+            (matching(filter).second + listOfNotNull(songId)).toTypedArray()
+        ).use { cursor ->
+        buildList {
+            while (cursor.moveToNext()) {
+                val song = cursor.librarySong()
+                val status = when {
+                    cursor.getInt(25) == 0 || cursor.getString(27) == LibraryRootState.UNAVAILABLE.name -> TagFileStatus.UNAVAILABLE
+                    cursor.getInt(26) == 0 -> TagFileStatus.UNREADABLE
+                    song.startFrame != null -> TagFileStatus.CUE
+                    else -> TagFileStatus.READABLE
+                }
+                add(MusicTagSource(song.id, song.uri, song.title, song.artist, song.album, song.musicTags.albumArtist,
+                    cursor.getString(22), cursor.getString(23), cursor.getString(24), status, song.durationUs))
+            }
+        }
+    }
+
+    private fun songQuery(filter: LibraryFilter, includeTagSources: Boolean = false, songId: String? = null): String {
+        val (matching, _) = matching(filter)
+        val where = if (songId == null) matching else "$matching AND t.id=?"
         val available = "(f.present=1 AND f.readable=1 AND r.state!='UNAVAILABLE')"
         val choose = "SELECT f2.rowid FROM files f2 JOIN roots r2 ON r2.uri=f2.root WHERE f2.id=t.id ORDER BY (f2.present=1 AND f2.readable=1 AND r2.state!='UNAVAILABLE') DESC,f2.root LIMIT 1"
         val years = if (filter.kind == LibraryGroupKind.ARTIST)
             "LEFT JOIN (SELECT NULLIF(album,'') album_key,NULLIF(album_artist,'') artist_key,CASE WHEN MIN(year)=MAX(year) THEN MIN(year) END year,MIN(NULLIF(sort_album,'')) sort_album,MIN(NULLIF(sort_album_artist,'')) sort_artist FROM tracks WHERE cue_hidden=0 GROUP BY album_key,artist_key) ay ON ay.album_key IS NULLIF(t.album,'') AND ay.artist_key IS NULLIF(t.album_artist,'')" else ""
-        return "SELECT t.id,f.uri,t.title,t.artist,t.album,t.duration,t.codec,t.rate,$available AS available,$musicTagColumns,t.added_at,t.start_frame,t.end_frame,COALESCE(NULLIF(t.sort_title,''),t.title) AS sort_key FROM tracks t JOIN files f ON f.id=t.id JOIN roots r ON r.uri=f.root $years WHERE f.rowid=($choose) AND $where ORDER BY ${orderFor(filter)}"
+        val tagSources = if (includeTagSources) ",f.root,r.name,f.name,f.present,f.readable,r.state" else ""
+        return "SELECT t.id,f.uri,t.title,t.artist,t.album,t.duration,t.codec,t.rate,$available AS available,$musicTagColumns,t.added_at,t.start_frame,t.end_frame,COALESCE(NULLIF(t.sort_title,''),t.title) AS sort_key$tagSources FROM tracks t JOIN files f ON f.id=t.id JOIN roots r ON r.uri=f.root $years WHERE f.rowid=($choose) AND $where ORDER BY ${orderFor(filter)}"
     }
     /** Locate the anchor before applying the queue cap; all reads share one SQLite snapshot. */
     fun queueWindow(filter: LibraryFilter, startId: String?, limit: Int = 1000): LibraryQueueWindow? {
@@ -148,6 +177,14 @@ internal class LibraryDatabase(context: Context, name: String = "library.db",pri
     }
     fun groups(kind: LibraryGroupKind, search: String = "", limit: Int = 100, offset: Int = 0,sort:LibrarySort=LibrarySort.TITLE): LibraryGroupPage {
         return groupPage(kind,LibraryFilter(search),limit,offset,sort)
+    }
+    /** Where [album] sits in the full album list in title order, as [groups] pages it; null once it is gone. */
+    fun albumIndex(album: AlbumIdentity): Int? {
+        val (query, arguments) = groupQuery(LibraryGroupKind.ALBUM, LibraryFilter(), LibrarySort.TITLE)
+        readableDatabase.rawQuery(query, arguments.toTypedArray()).use { c ->
+            while (c.moveToNext()) if (c.stringOrNull(0) == album.title && c.stringOrNull(3) == album.albumArtist) return c.position
+        }
+        return null
     }
     fun albumsForArtist(artist:String?,search:String="",limit:Int=100,offset:Int=0):LibraryGroupPage =
         groupPage(LibraryGroupKind.ALBUM,LibraryFilter(search,LibraryGroupKind.ARTIST,artist),limit,offset,LibrarySort.YEAR)
@@ -218,8 +255,44 @@ internal class LibraryDatabase(context: Context, name: String = "library.db",pri
         }
     }
 
+    fun albumEditions(album: AlbumIdentity): List<AlbumEdition> {
+        if (album.title.isNullOrBlank()) return emptyList()
+        val (where, arguments) = matching(album.copy(edition = null).filter())
+        val query = """
+            WITH memberships AS (
+                SELECT t.id, ${albumEditionKey("f")} AS edition, r.name AS root_name, t.year, UPPER(t.codec) AS codec
+                FROM tracks t JOIN files f ON f.id=t.id JOIN roots r ON r.uri=f.root WHERE $where
+            ), editions AS (
+                SELECT id, MIN(edition) AS edition FROM memberships GROUP BY id
+            )
+            SELECT m.edition, MIN(m.root_name), MIN(m.year), MAX(m.year),
+                CASE WHEN COUNT(DISTINCT COALESCE(m.codec,'')) > 1 THEN 'Mixed' ELSE MIN(m.codec) END
+            FROM memberships m JOIN editions e ON e.id=m.id AND e.edition=m.edition GROUP BY m.edition
+            ORDER BY MIN(m.year) IS NULL, MIN(m.year), m.edition COLLATE NOCASE, m.edition
+        """.trimIndent()
+        return readableDatabase.rawQuery(query, arguments.toTypedArray()).use { c ->
+            buildList {
+                while (c.moveToNext()) {
+                    val edition = c.getString(0)
+                    val folder = if (edition.startsWith("path:")) edition.substringAfterLast('/').substringAfterLast(':')
+                        .ifBlank { c.getString(1) } else c.getString(1)
+                    val year = c.longOrNull(2)?.toInt()?.takeIf { c.longOrNull(2) == c.longOrNull(3) }
+                    add(AlbumEdition(album.copy(edition = edition), folder, year, c.stringOrNull(4)))
+                }
+            }
+        }
+    }
+
+    fun albumForSong(id: String): AlbumIdentity? = readableDatabase.rawQuery("""
+        SELECT NULLIF(t.album,''), NULLIF(t.album_artist,''),
+            (SELECT MIN(${albumEditionKey("f")}) FROM files f WHERE f.id=t.id)
+        FROM tracks t WHERE t.id=? AND t.cue_hidden=0 AND NULLIF(t.album,'') IS NOT NULL AND EXISTS(SELECT 1 FROM files f WHERE f.id=t.id)
+    """.trimIndent(), arrayOf(id)).use { c ->
+        if (c.moveToFirst()) AlbumIdentity(c.stringOrNull(0), c.stringOrNull(1), c.stringOrNull(2)) else null
+    }
+
     fun albumSummary(album: AlbumIdentity): AlbumSummary {
-        val (where, arguments) = matching(LibraryFilter(kind = LibraryGroupKind.ALBUM, value = album.title, albumArtist = album.albumArtist))
+        val (where, arguments) = matching(album.filter())
         val db = readableDatabase
         val facts = db.rawQuery("SELECT MIN(t.year),MAX(t.year),MAX(t.disc_total),COUNT(DISTINCT t.disc_no) FROM tracks t WHERE $where", arguments.toTypedArray()).use { c ->
             c.moveToFirst()
@@ -252,6 +325,10 @@ internal class LibraryDatabase(context: Context, name: String = "library.db",pri
                 if (filter.kind == LibraryGroupKind.ALBUM) {
                     conditions += if (filter.albumArtist == null) "NULLIF(t.album_artist,'') IS NULL" else "NULLIF(t.album_artist,'')=?"
                     filter.albumArtist?.let { arguments += it }
+                    filter.edition?.let { edition ->
+                        conditions += "(SELECT MIN(${albumEditionKey("e")}) FROM files e WHERE e.id=t.id)=?"
+                        arguments += edition
+                    }
                 }
             }
             LibraryGroupKind.FOLDER -> {
@@ -295,8 +372,16 @@ internal class LibraryDatabase(context: Context, name: String = "library.db",pri
             ArtworkSource(uri, artworkKey(id, uri, size, modified, versions.sorted().joinToString("")), available)
         }
     }
+    /** The song's own file in a readable folder, for the .lrc beside it; null for a CUE track, whose file holds other songs too. */
+    fun songPlace(id: String): SongPlace? {
+        if (!id.matches(Regex("[0-9a-f]{64}"))) return null
+        return readableDatabase.rawQuery("SELECT f.root,f.document_id,f.name FROM files f JOIN tracks t ON t.id=f.id JOIN roots r ON r.uri=f.root " +
+            "WHERE f.id=? AND t.start_frame IS NULL AND f.present=1 AND f.readable=1 AND r.state!='UNAVAILABLE' ORDER BY f.root LIMIT 1", arrayOf(id)).use { c ->
+            if (c.moveToFirst()) SongPlace(c.getString(0), c.getString(1), c.getString(2)) else null
+        }
+    }
     fun albumArtworkSongs(album: AlbumIdentity): List<String> {
-        val (where, arguments) = matching(LibraryFilter(kind = LibraryGroupKind.ALBUM, value = album.title, albumArtist = album.albumArtist))
+        val (where, arguments) = matching(album.filter())
         return readableDatabase.rawQuery("SELECT t.id FROM tracks t WHERE $where AND EXISTS(SELECT 1 FROM files f JOIN roots r ON r.uri=f.root WHERE f.id=t.id AND f.present=1 AND f.readable=1 AND r.state!='UNAVAILABLE') ORDER BY $albumOrder LIMIT 4",
             arguments.toTypedArray()).use { c -> buildList { while (c.moveToNext()) add(c.getString(0)) } }
     }
@@ -311,12 +396,12 @@ internal class LibraryDatabase(context: Context, name: String = "library.db",pri
     override fun cachedBatch(root: String, keys: List<String>): Map<String, LibraryCached> {
         require(keys.size in 1..SCAN_BATCH_SIZE)
         return readableDatabase.rawQuery(
-            "SELECT f.document_id,f.uri,f.name,f.size,f.modified,f.readable,t.title,t.artist,t.album,t.duration,t.codec,t.rate,t.bits,t.channels,$musicTagColumns,t.tags_version,t.sort_title,t.sort_artist,t.sort_album,t.sort_album_artist,f.id,f.present,t.cue_hidden FROM files f JOIN tracks t ON t.id=f.id WHERE f.root=? AND f.id IN (${placeholders(keys.size)})",
+            "SELECT f.document_id,f.uri,f.name,f.size,f.modified,f.readable,t.title,t.artist,t.album,t.duration,t.codec,t.rate,t.bits,t.channels,$musicTagColumns,t.tags_version,t.sort_title,t.sort_artist,t.sort_album,t.sort_album_artist,f.id,f.present,t.cue_hidden,f.tag_digest FROM files f JOIN tracks t ON t.id=f.id WHERE f.root=? AND f.id IN (${placeholders(keys.size)})",
             (listOf(root) + keys).toTypedArray()).use { c ->
             buildMap {
                 while (c.moveToNext()) {
                     val key = c.getString(28)
-                    val document = LibraryDocument(c.getString(0), key, c.getString(1), c.getString(2), "audio/", c.longOrNull(3), c.longOrNull(4))
+                    val document = LibraryDocument(c.getString(0), key, c.getString(1), c.getString(2), "audio/", c.longOrNull(3), c.longOrNull(4), c.stringOrNull(31))
                     val audio = if (c.getInt(5) == 0) null else LibraryAudio(c.getString(6), c.stringOrNull(7), c.stringOrNull(8), c.longOrNull(9), c.getString(10), c.getInt(11), c.longOrNull(12)?.toInt(), c.getInt(13), c.musicTags(14),
                         com.evanna.player.decoder.SortTags(c.stringOrNull(24), c.stringOrNull(25), c.stringOrNull(26), c.stringOrNull(27)))
                     put(key, LibraryCached(document, audio, c.getInt(23), c.getInt(29) != 0, c.getInt(30) != 0))
@@ -328,12 +413,12 @@ internal class LibraryDatabase(context: Context, name: String = "library.db",pri
     override fun fingerprints(root: String, keys: List<String>): Map<String, LibraryFingerprint> {
         require(keys.size in 1..SCAN_BATCH_SIZE)
         return readableDatabase.rawQuery(
-            "SELECT f.id,f.uri,f.name,f.size,f.modified,f.present,f.readable,t.tags_version,t.cue_hidden FROM files f JOIN tracks t ON t.id=f.id WHERE f.root=? AND f.id IN (${placeholders(keys.size)})",
+            "SELECT f.id,f.uri,f.name,f.size,f.modified,f.present,f.readable,t.tags_version,t.cue_hidden,f.tag_digest FROM files f JOIN tracks t ON t.id=f.id WHERE f.root=? AND f.id IN (${placeholders(keys.size)})",
             (listOf(root) + keys).toTypedArray()).use { cursor ->
             buildMap {
                 while (cursor.moveToNext()) put(cursor.getString(0), LibraryFingerprint(cursor.getString(1), cursor.getString(2),
                     cursor.longOrNull(3), cursor.longOrNull(4), cursor.getInt(5) != 0, cursor.getInt(6) != 0,
-                    cursor.getInt(7), cursor.getInt(8) != 0))
+                    cursor.getInt(7), cursor.getInt(8) != 0, cursor.stringOrNull(9)))
             }
         }
     }
@@ -368,6 +453,7 @@ internal class LibraryDatabase(context: Context, name: String = "library.db",pri
         val file = ContentValues().apply {
             put("root", root); put("id", document.key); put("document_id", document.id); put("uri", document.uri); put("name", document.name)
             put("size", document.size); put("modified", document.modified); put("token", token); put("present", 1); put("readable", if (audio == null) 0 else 1)
+            put("tag_digest", document.tagDigest)
         }
         db.insertWithOnConflict("files", null, file, SQLiteDatabase.CONFLICT_REPLACE).also { check(it >= 0) }
         // Shown again unless this scan's sheet pass still covers it.
@@ -485,6 +571,22 @@ private fun SQLiteDatabase.hasValues(table: String, where: String, args: Array<S
         cursor.moveToFirst() && columns.indices.all { cursor.stringOrNull(it) == values.getAsString(columns[it]) }
     }
 }
+private fun albumEditionKey(file: String): String {
+    // External Storage document IDs include the path. Other document providers may use opaque IDs.
+    val parent = "substr($file.document_id,1,length($file.document_id)-length($file.name)-1)"
+    val beforeNumber = "rtrim($parent,'0123456789')"
+    val discStem = "rtrim($beforeNumber,' ._-')"
+    val discLabel = "lower(substr($discStem,-5)) IN ('/disc','/disk')"
+    val cdLabel = "lower(substr($discStem,-3))='/cd'"
+    val directory = "CASE WHEN t.disc_total>1 AND t.disc_no>0 AND " +
+        "CAST(substr($parent,length($beforeNumber)+1) AS INTEGER)=t.disc_no THEN " +
+        "CASE WHEN $discLabel THEN substr($discStem,1,length($discStem)-5) " +
+        "WHEN $cdLabel THEN substr($discStem,1,length($discStem)-3) ELSE $parent END ELSE $parent END"
+    return "CASE WHEN $file.root LIKE 'content://com.android.externalstorage.documents/%' " +
+        "AND substr($file.document_id,-length($file.name)-1)='/'||$file.name " +
+        "THEN 'path:'||($directory) ELSE 'root:'||$file.root END"
+}
+
 private fun placeholders(count: Int) = List(count) { "?" }.joinToString(",")
 private fun Cursor.stringOrNull(column: Int): String? = if (isNull(column)) null else getString(column)
 private fun Cursor.longOrNull(column: Int): Long? = if (isNull(column)) null else getLong(column)

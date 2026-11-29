@@ -4,7 +4,7 @@ param(
     [switch]$TransportSilence,
     [switch]$AllModes,
     [switch]$Disconnect,
-    [ValidateSet('Usb', 'UsbMusic', 'VolumeSettings', 'VolumeSettingsRestore', 'VolumeKeys', 'VolumeKeysUsb', 'SessionMetadata', 'DacProfiles', 'Playlists', 'Favorites', 'History', 'RecentlyAdded', 'LibrarySort', 'LibraryPaging', 'ArtistLibrary', 'GenreComposer', 'FolderManagement', 'Loudness', 'LoudnessStore', 'EqualizerStore', 'CrossfeedStore', 'Android', 'PlayerUi', 'PlayerFlow', 'Artwork', 'ArtworkLibrary', 'Lyrics', 'Tags', 'Cue', 'LibraryMigration', 'AlbumLibrary', 'AlbumUi', 'LibraryContext', 'ContextUi', 'LibraryState', 'Gapless', 'GaplessAndroid', 'AudioEndurance', 'AudioRouteLoss', 'Modes', 'Queue', 'QueueLibrary', 'Shuffle', 'ShuffleStore', 'ShuffleSeed', 'ShuffleCheck', 'ShuffleClear', 'RestoreStore', 'RestoreSeed', 'RestoreCheck', 'RestoreMissing', 'RestoreResume', 'RestoreEmpty', 'RestoreDirectSeed', 'RestoreDirectCheck', 'Library', 'LibraryBrowse', 'LibraryBrowseUi', 'LibraryGrant', 'LibraryRevoke', 'Session', 'SessionUsb', 'Diagnostics', 'DiagnosticsCrash', 'DiagnosticsHistory', 'Decoder', 'FileGrant', 'Picker')][string]$Probe = 'Usb'
+    [ValidateSet('Usb', 'UsbMusic', 'VolumeSettings', 'VolumeSettingsRestore', 'VolumeKeys', 'VolumeKeysUsb', 'SessionMetadata', 'DacProfiles', 'Playlists', 'Favorites', 'History', 'RecentlyAdded', 'LibrarySort', 'LibraryPaging', 'ArtistLibrary', 'GenreComposer', 'FolderManagement', 'Loudness', 'LoudnessStore', 'CrossfeedStore', 'Android', 'PlayerUi', 'PlayerFlow', 'Artwork', 'ArtworkLibrary', 'Lyrics', 'Tags', 'Cue', 'LibraryMigration', 'AlbumLibrary', 'AlbumUi', 'LibraryContext', 'ContextUi', 'LibraryState', 'Gapless', 'GaplessAndroid', 'AudioEndurance', 'AudioRouteLoss', 'Modes', 'Queue', 'QueueLibrary', 'Shuffle', 'ShuffleStore', 'ShuffleSeed', 'ShuffleCheck', 'ShuffleClear', 'RestoreStore', 'RestoreSeed', 'RestoreCheck', 'RestoreMissing', 'RestoreResume', 'RestoreEmpty', 'RestoreDirectSeed', 'RestoreDirectCheck', 'Library', 'LibraryBrowse', 'LibraryBrowseUi', 'LibraryGrant', 'LibraryRevoke', 'Session', 'SessionUsb', 'Diagnostics', 'DiagnosticsCrash', 'DiagnosticsHistory', 'Decoder', 'FileGrant', 'Picker')][string]$Probe = 'Usb'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -61,7 +61,6 @@ if ($Probe -ne 'Usb') {
         'FolderManagement' { 'folder-management' }
         'Loudness' { 'loudness' }
         'LoudnessStore' { 'loudness-store' }
-        'EqualizerStore' { 'equalizer-store' }
         'CrossfeedStore' { 'crossfeed-store' }
         'VolumeSettings' { 'volume-settings' }
         'VolumeSettingsRestore' { 'volume-settings-restore' }
@@ -104,7 +103,7 @@ if ($Probe -ne 'Usb') {
     }
     $arguments += @('-e', 'probe', $mode)
 }
-$arguments += 'com.evanna.player.test/com.evanna.player.playback.UsbAdapterProbe'
+$arguments += 'com.evanna.player.dev.test/com.evanna.player.playback.UsbAdapterProbe'
 $reply = [System.Collections.Generic.List[string]]::new()
 # Show readiness immediately; keep the complete output for final result validation.
 & $adb @arguments 2>&1 | Tee-Object -FilePath (Join-Path $outputDir 'results.log') | ForEach-Object {

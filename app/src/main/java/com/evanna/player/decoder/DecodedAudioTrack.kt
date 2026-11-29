@@ -17,21 +17,24 @@ import java.security.MessageDigest
 internal class DecodedAudioTrack private constructor(
     override val format: TrackPcmFormat, private val decoderFactory: () -> NativeDecoder,
     private val releaseGrant: () -> Unit,
-    override val gaplessEligible:Boolean,
+    private val exactBoundaries: Boolean,
     override val loudnessTags:com.evanna.player.loudness.LoudnessTags,
 ) : PcmTrack {
     override val id = "evanna:local:${UUID.randomUUID()}"
     override val seekable = true
+    override val gaplessEligible get() = exactBoundaries
     private var closed = false
     override fun open(): PcmReader {
         check(!closed)
         val decoder = decoderFactory()
         return try {
-            val actual = pcmFormat(decoder.info)
-            check(actual == format && decoder.info.gaplessEligible==gaplessEligible && decoder.info.loudnessTags==loudnessTags) { "The selected audio format or gain tags changed" }
+            val actual = decoder.info.trackPcmFormat()
+            check(actual == format && decoder.info.gaplessEligible==exactBoundaries && decoder.info.loudnessTags==loudnessTags) { "The selected audio format or gain tags changed" }
             object : PcmReader {
                 override val format = actual
-                override fun read(target: ByteBuffer, maxFrames: Int) = decoder.readPcm(target, maxFrames)
+                override val floating = format.floatPcmBits != null
+                override val decoderClippedSamples get() = if (decoder.info.quantized && !floating) decoder.stats().clippedSamples else 0L
+                override fun read(target: ByteBuffer, maxFrames: Int) = decoder.readPcm(target, maxFrames, floating)
                 override fun seekTo(positionUs: Long) = decoder.seekTo(positionUs)
                 override fun requestCancel() = decoder.requestCancel()
                 override fun close() = decoder.close()
@@ -45,7 +48,7 @@ internal class DecodedAudioTrack private constructor(
         /** Caller owns grant acquisition and unwinds it if this preparation fails. */
         internal fun prepare(decoderFactory: () -> NativeDecoder, releaseGrant: () -> Unit = {}): DecodedAudioTrack {
             val info = decoderFactory().use { it.info }
-            return DecodedAudioTrack(pcmFormat(info), decoderFactory, releaseGrant,info.gaplessEligible,info.loudnessTags)
+            return DecodedAudioTrack(info.trackPcmFormat(), decoderFactory, releaseGrant,info.gaplessEligible,info.loudnessTags)
         }
 
         fun local(context: Context, uri: Uri): DecodedAudioTrack {
@@ -88,12 +91,12 @@ internal class DecodedAudioTrack private constructor(
                     ?: throw IOException("DESCRIPTOR_UNAVAILABLE") }, release)
             } catch (failure: Throwable) { release(); throw failure }
         }
-
-        private fun pcmFormat(info: DecoderInfo) = TrackPcmFormat(info.sampleRate, info.significantBits ?: 32,
-            info.channels, info.significantBits, sourceCodec(info.codec, info.sampleRate),
-            info.lossless && !info.quantized && info.significantBits != null, info.durationUs)
     }
 }
+
+internal fun DecoderInfo.trackPcmFormat() = TrackPcmFormat(sampleRate, significantBits ?: 32, channels, significantBits,
+    sourceCodec(codec, sampleRate), seekable && lossless && !quantized && significantBits != null,
+    durationUs.takeIf { seekable }, sourceChannels, sourceLayout)
 
 /** FFmpeg's DSD decoders output PCM at 1/8 of the DSD rate, so 352.8 kHz names DSD64 (2.8224 MHz). */
 internal fun sourceCodec(codec: String, rate: Int): String {
@@ -118,13 +121,13 @@ internal fun isLocalDocument(context: Context, uri: Uri): Boolean {
 }
 
 /** Explicit selection inspects tags without acquiring/releasing the playback factory's read lease. */
-internal fun inspectLocalQueueSource(context: Context, uri: Uri): QueueSource {
+internal fun inspectLocalQueueSource(context: Context, uri: Uri, fallbackTitle: String = "Local audio file"): QueueSource {
     val app = context.applicationContext
     if (!isLocalDocument(app, uri)) throw IOException("LOCAL_PROVIDER_REQUIRED")
     val info = app.contentResolver.openFileDescriptor(uri, "r")?.use { descriptor ->
         NativeDecoder.open(descriptor.fd).use { it.info }
     } ?: throw IOException("DESCRIPTOR_UNAVAILABLE")
-    return QueueSource(null, info.title ?: "Local audio file", info.artist, info.album, info.durationUs, uri.toString(),info.musicTags) {
+    return QueueSource(null, info.title ?: fallbackTitle, info.artist, info.album, info.durationUs, uri.toString(),info.musicTags) {
         DecodedAudioTrack.local(app, uri)
     }
 }

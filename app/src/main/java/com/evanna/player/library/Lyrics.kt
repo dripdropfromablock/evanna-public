@@ -115,6 +115,38 @@ private fun wordPieces(row: String): List<Pair<Long?, String>>? {
     return pieces.filter { it.second.isNotEmpty() }.takeIf { it.isNotEmpty() }
 }
 
+private val lyricsRank = compareBy<Lyrics>({ it.timed }, { it.lines.size })
+
 /** The best of a file's lyric tags: timed beats plain, then more lines win. */
 internal fun bestLyrics(texts: List<String>): Lyrics? =
-    texts.distinct().mapNotNull(::parseLyrics).maxWithOrNull(compareBy<Lyrics>({ it.timed }, { it.lines.size }))
+    texts.distinct().mapNotNull(::parseLyrics).maxWithOrNull(lyricsRank)
+
+internal enum class LyricsSource(val label: String) {
+    AUTOMATIC("Automatic"), EMBEDDED("Embedded in file"), LOCAL("Local .lrc"), FETCHED("Fetched from LRCLIB")
+}
+
+internal data class LyricsVersions(val embedded: Lyrics? = null, val local: Lyrics? = null, val fetched: Lyrics? = null) {
+    operator fun get(source: LyricsSource): Lyrics? = when (source) {
+        LyricsSource.AUTOMATIC -> resolve(source).lyrics
+        LyricsSource.EMBEDDED -> embedded
+        LyricsSource.LOCAL -> local
+        LyricsSource.FETCHED -> fetched
+    }
+
+    fun resolve(preference: LyricsSource): LyricsSelection {
+        val choice = preference.takeUnless { it == LyricsSource.AUTOMATIC }?.let { source ->
+            get(source)?.let { source to it }
+        }
+        val nearFile = listOfNotNull(embedded?.let { LyricsSource.EMBEDDED to it }, local?.let { LyricsSource.LOCAL to it })
+        val active = choice ?: nearFile.maxWithOrNull { a, b -> lyricsRank.compare(a.second, b.second) }
+            ?: fetched?.let { LyricsSource.FETCHED to it }
+        return LyricsSelection(this, preference, active?.first, active?.second)
+    }
+}
+
+internal data class LyricsSelection(
+    val versions: LyricsVersions,
+    val preference: LyricsSource,
+    val activeSource: LyricsSource?,
+    val lyrics: Lyrics?,
+)

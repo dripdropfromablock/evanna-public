@@ -19,7 +19,6 @@ internal enum class UsbPlaybackFailure {
     NOT_OPEN, UNSUPPORTED_FORMAT, CONVERSION_REQUIRED, STREAM_MISMATCH, CLOCK_MISMATCH,
     CLOCK_UNVERIFIED, FEEDBACK_UNVERIFIED, VOLUME_UNVERIFIED, DISCONNECTED, TRANSFER_FAILED,
     WRITE_FAILED, STOP_FAILED, CLOSE_FAILED, OUTPUT_FAILED, SOURCE_OPEN_FAILED, SOURCE_READ_FAILED, SOURCE_CLOSE_FAILED, SOURCE_SEEK_FAILED, DRAIN_UNVERIFIED, ROUTE_CHANGED,
-    EQ_HEADROOM_REQUIRED,
 }
 
 internal data class UsbPlaybackReadiness(
@@ -59,8 +58,10 @@ internal data class UsbPlaybackSnapshot(
     val usbKeyStepDb: Float = USB_KEY_STEP_DEFAULT_DB,
     val historyStream:Long=0,val historyPlayId:String?=null,val historyQueueId:String?=null,
     val levelingMode:LevelingMode=LevelingMode.OFF,val leveling:LevelingDecision=LevelingDecision(),val appliedGainDb:Float?=null,
-    val eqEnabled:Boolean=false,val equalizer:EqualizerPreset?=null,val eqProcessed:Boolean=false,val eqPreampDb:Float=0f,
+    /** The built-in EQ changed this stream's samples, at [eqPreampDb] (preamp plus auto headroom). */
+    val eqProcessed:Boolean=false,val eqPreampDb:Float=0f,
     val crossfeed:Crossfeed=Crossfeed.OFF,val crossfeedProcessed:Boolean=false,
+    val decoderClippedSamples: Long = 0,
 )
 
 /** Backend evidence must come from the transport, never from requested settings. */
@@ -69,7 +70,6 @@ internal interface UsbPlaybackOutput : PlaybackOutput {
     val profileIdentityKey:String? get()=null
     override val route get() = PlaybackRoute.DIRECT_USB
     override val description: String
-    fun setEqualizer(bands: List<EqBand>, preampDb: Float)
     /** Synthetic outputs may ignore it; plan/stream processing evidence then disagrees and playback fails closed. */
     fun setCrossfeed(level:Crossfeed) {}
     fun plan(source: PcmFormat): PlaybackPlan?
@@ -140,8 +140,6 @@ internal class UsbPlaybackController(
     private var volumeLimitDb = validVolumeLimit(initialVolumeLimitDb) ?: USB_VOLUME_LIMIT_DEFAULT_DB
     private var usbKeyStepDb = validUsbKeyStep(initialUsbKeyStepDb) ?: USB_KEY_STEP_DEFAULT_DB
     private var levelingMode=LevelingMode.OFF
-    private var equalizer:EqualizerPreset?=null
-    private var eqEnabled=false
     private var crossfeed=Crossfeed.OFF
     private val mutableSnapshot = MutableStateFlow(UsbPlaybackSnapshot(usbPolicy = initialUsbPolicy, followSongRate = initialFollowSongRate,
         startVolumeDb = startVolumeDb, volumeLimitDb = volumeLimitDb, usbKeyStepDb = usbKeyStepDb))
@@ -150,6 +148,9 @@ internal class UsbPlaybackController(
     private var output: PlaybackOutput? = null
     private var writer: Job? = null
     private var reader: PcmReader? = null
+    @Volatile private var openingSource:com.evanna.player.network.CancelScope?=null
+    private val sourceCancellationEpoch=java.util.concurrent.atomic.AtomicLong()
+    fun cancelPendingSource(){sourceCancellationEpoch.incrementAndGet();openingSource?.cancel()}
     private var sequence:GaplessReader?=null
     val completedTrack:PcmTrack? get()=sequence?.completed(mutableSnapshot.value.stats?.framesCompleted ?: 0)?.track
     private var transportStarted = false
@@ -170,14 +171,14 @@ internal class UsbPlaybackController(
             maxUsbRate=profile.maxRate;startVolumeDb=profile.startVolumeDb;volumeLimitDb=profile.volumeLimitDb;usbKeyStepDb=profile.keyStepDb
             dacProfileKey=profile.identity.key;dacProfileName=profile.identity.displayName
             levelingMode=profile.levelingMode
-            equalizer=profile.equalizer;eqEnabled=profile.eqEnabled;crossfeed=profile.crossfeed
+            crossfeed=profile.crossfeed
         }
         val previous = mutableSnapshot.value
         val position = if (replay) 0 else previous.positionUs
         mutableSnapshot.value = UsbPlaybackSnapshot(generation, UsbPlaybackState.PREPARING, deviceId,
             source = previous.source, trackId = previous.trackId, positionUs = position, startPositionUs = position, route = route, usbPolicy = usbPolicy,
             followSongRate = followSongRate, queueId=previous.queueId, startVolumeDb = startVolumeDb, volumeLimitDb = volumeLimitDb, usbKeyStepDb = usbKeyStepDb,
-            maxUsbRate=maxUsbRate,dacProfileKey=dacProfileKey,dacProfileName=dacProfileName,levelingMode=levelingMode,eqEnabled=eqEnabled,equalizer=equalizer,crossfeed=crossfeed)
+            maxUsbRate=maxUsbRate,dacProfileKey=dacProfileKey,dacProfileName=dacProfileName,levelingMode=levelingMode,crossfeed=crossfeed)
         try {
             currentCoroutineContext().ensureActive()
             output = create()
@@ -198,17 +199,19 @@ internal class UsbPlaybackController(
     }
 
     suspend fun start(source: PcmFixture, allowConversion: Boolean = false): Boolean =
-        startSource(source, null, { FixtureReader(source) }, allowConversion)
+        startSource(source, null, { _ -> FixtureReader(source) }, allowConversion)
 
     suspend fun start(track: PcmTrack, allowConversion: Boolean = false, positionUs: Long = 0,continuation:GaplessPlayback?=null,
         historyPlayId:String=java.util.UUID.randomUUID().toString()): Boolean {
         require(positionUs >= 0 && (positionUs == 0L || track.seekable))
-        return startSource(track.format, track.id, track::open, allowConversion, positionUs,track,continuation,historyPlayId)
+        return startSource(track.format, track.id, {track.open(it)}, allowConversion, positionUs,track,continuation,historyPlayId)
     }
 
-    private suspend fun startSource(source: PcmFormat, trackId: String?, openReader: () -> PcmReader,
+    private suspend fun startSource(source: PcmFormat, trackId: String?, openReader: (com.evanna.player.network.CancelScope) -> PcmReader,
         allowConversion: Boolean, positionUs: Long = 0,track:PcmTrack?=null,continuation:GaplessPlayback?=null,
-        historyPlayId:String=java.util.UUID.randomUUID().toString()): Boolean = prepareCommand(releaseOnCancellation = false) {
+        historyPlayId:String=java.util.UUID.randomUUID().toString()): Boolean {
+        val requestedEpoch=sourceCancellationEpoch.get()
+        return prepareCommand(releaseOnCancellation = false) {
         if (quarantined) return@prepareCommand false
         val owned = output ?: return@prepareCommand fail(UsbPlaybackFailure.NOT_OPEN)
         invalidate()
@@ -220,10 +223,12 @@ internal class UsbPlaybackController(
             source = source, trackId = trackId, framesAccepted = 0,
             conversionAllowed = allowConversion && owned.route == PlaybackRoute.DIRECT_USB && usbPolicy == UsbPlaybackPolicy.STRICT,
             positionUs = positionUs, startPositionUs = positionUs,
-            plan = null, stream = null, androidStream = null, stats = null,
+            plan = null, stream = null, androidStream = null, stats = null, decoderClippedSamples = 0,
             readiness = UsbPlaybackReadiness(), failure = null,queueId=null,sourceStartFrame=0,usbVolume=null,
             historyStream=++historyStream,historyPlayId=historyPlayId,historyQueueId=continuation?.queueId,leveling=LevelingDecision(),appliedGainDb=null,eqProcessed=false,eqPreampDb=0f,
             crossfeedProcessed=false)
+        val opening=com.evanna.player.network.CancelScope()
+        var unregisterReader:()->Unit={}
         try {
             currentCoroutineContext().ensureActive()
             val usb = owned as? UsbPlaybackOutput
@@ -234,32 +239,17 @@ internal class UsbPlaybackController(
             if (owned.route == PlaybackRoute.DIRECT_USB) {
                 check(usb != null)
                 if(!usb.setLevelingOffsetDb(streamLeveling.offsetDb))return@prepareCommand fail(UsbPlaybackFailure.VOLUME_UNVERIFIED)
-                val eq=if(eqEnabled && source is TrackPcmFormat)checkNotNull(equalizer).config else EqualizerConfig()
-                usb.setEqualizer(eq.bands,eq.preampDb)
                 val feed=if(source is TrackPcmFormat)crossfeed else Crossfeed.OFF
                 usb.setCrossfeed(feed)
-                // Its sine gain never exceeds 0 dB (native tests), so EQ headroom alone stays sufficient.
+                // Its sine gain never exceeds 0 dB (native tests), and the EQ's limiter runs before it.
                 val crossfed=feed!=Crossfeed.OFF && source.channels==2
                 val cap=maxUsbRate
                 plan = if (cap==null) usb.plan(source) else usb.plan(source,cap)
-                mutableSnapshot.update {it.copy(plan=plan)}
+                mutableSnapshot.update {it.copy(plan=plan,crossfeedProcessed=plan!=null && crossfed)}
                 planFailure(source,plan,true,maxUsbRate)?.let {return@prepareCommand fail(it)}
-                if(plan!=null) {
-                    val safe=if(eq.bands.isEmpty() && eq.preampDb==0f)EqualizerHeadroom(0f,0.0,false)
-                        else {
-                            if(plan.outputRate !in 8000..768000)return@prepareCommand fail(UsbPlaybackFailure.UNSUPPORTED_FORMAT)
-                            equalizerHeadroom(eq,plan.outputRate)
-                        }
-                    val preamp=safe.preampDb ?: return@prepareCommand fail(UsbPlaybackFailure.EQ_HEADROOM_REQUIRED)
-                    if(preamp!=eq.preampDb) {
-                        usb.setEqualizer(eq.bands,preamp)
-                        plan=if(cap==null)usb.plan(source)else usb.plan(source,cap)
-                    }
-                    mutableSnapshot.update {it.copy(eqProcessed=safe.processed,eqPreampDb=preamp,crossfeedProcessed=crossfed)}
-                    if(plan!=null && plan.processed!=(safe.processed || crossfed))return@prepareCommand fail(UsbPlaybackFailure.STREAM_MISMATCH)
-                }
+                if(plan!=null && plan.processed!=crossfed)return@prepareCommand fail(UsbPlaybackFailure.STREAM_MISMATCH)
                 mutableSnapshot.value = mutableSnapshot.value.copy(plan = plan)
-                planFailure(source, plan, allowConversion || usbPolicy == UsbPlaybackPolicy.COMPATIBILITY,maxUsbRate)?.let { return@prepareCommand fail(it) }
+                planFailure(source, plan, allowConversion || usbPolicy == UsbPlaybackPolicy.COMPATIBILITY,maxUsbRate,crossfed)?.let { return@prepareCommand fail(it) }
                 usb.startVolumeDb = startVolumeDb
                 usb.volumeLimitDb = volumeLimitDb
                 if (!usb.prepareVolume()) return@prepareCommand fail(UsbPlaybackFailure.VOLUME_UNVERIFIED)
@@ -268,21 +258,33 @@ internal class UsbPlaybackController(
             val androidBitPerfect=(owned as? AndroidAudioOutput)?.bitPerfect==true
             if(androidBitPerfect && !source.strictEligible)return@prepareCommand fail(UsbPlaybackFailure.UNSUPPORTED_FORMAT)
             currentCoroutineContext().ensureActive()
+            openingSource=opening
+            if(sourceCancellationEpoch.get()!=requestedEpoch)opening.cancel()
             try {
-                reader = openReader()
-                val actual = reader!!.format
+                opening.checkActive()
+                reader = openReader(opening)
+                val input=checkNotNull(reader)
+                unregisterReader=opening.watch {input.requestCancel()}
+                val actual = input.format
                 check(actual.sampleRate == source.sampleRate && actual.significantBits == source.significantBits &&
                     actual.channels == source.channels && actual.sourceBits == source.sourceBits &&
                     actual.codec == source.codec && actual.strictEligible == source.strictEligible)
             } catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) { return@prepareCommand abortStart(UsbPlaybackFailure.SOURCE_OPEN_FAILED) }
+            catch (_: Exception) {
+                return@prepareCommand if(sourceCancellationEpoch.get()!=requestedEpoch)abortCancelledStart()
+                else abortStart(UsbPlaybackFailure.SOURCE_OPEN_FAILED)
+            }
             try { if (positionUs > 0) reader!!.seekTo(positionUs) }
             catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) { return@prepareCommand abortStart(UsbPlaybackFailure.SOURCE_SEEK_FAILED) }
+            catch (_: Exception) {
+                return@prepareCommand if(sourceCancellationEpoch.get()!=requestedEpoch)abortCancelledStart()
+                else abortStart(UsbPlaybackFailure.SOURCE_SEEK_FAILED)
+            }
             if(track?.gaplessEligible==true && continuation!=null && (usb==null || plan?.resampled==false)) {
                 val decisions=java.util.concurrent.ConcurrentHashMap<String,Pair<LoudnessTags,LevelingDecision>>().apply {put(continuation.queueId,track.loudnessTags to streamLeveling)}
                 val continuous=GaplessReader(continuation.queueId,track,checkNotNull(reader),continuation.queue,continuation.focused,
-                    { next -> if(usb==null)!androidBitPerfect || next.strictEligible else usbPolicy==UsbPlaybackPolicy.COMPATIBILITY || (next.strictEligible && plan?.bitPerfect==true) },
+                    { next -> if(usb==null)!androidBitPerfect || next.strictEligible else usbPolicy==UsbPlaybackPolicy.COMPATIBILITY ||
+                        (next.strictEligible && (plan?.bitPerfect==true || onlyCrossfeed(source,plan))) },
                     {owned.stats().framesCompleted},positionUs,historyPlayId,successorAllowed={id,next ->
                         if(usb==null || levelingMode==LevelingMode.OFF)true else {
                             val cached=decisions[id]
@@ -299,6 +301,7 @@ internal class UsbPlaybackController(
                 mutableSnapshot.value=mutableSnapshot.value.copy(queueId=continuation.queueId)
             }
             currentCoroutineContext().ensureActive()
+            opening.checkActive()
             // A throwing start may still own partially submitted native transfers.
             transportStarted = true
             when (val started = owned.startOutput(source)) {
@@ -316,6 +319,7 @@ internal class UsbPlaybackController(
             currentCoroutineContext().ensureActive()
             healthFailure(owned)?.let { return@prepareCommand abortStart(it) }
             currentCoroutineContext().ensureActive()
+            opening.checkActive()
             mutableSnapshot.value = mutableSnapshot.value.copy(state = UsbPlaybackState.PLAYING)
             val session = generation
             val input = checkNotNull(reader)
@@ -327,9 +331,16 @@ internal class UsbPlaybackController(
                 if (stopWriter()) mutableSnapshot.value = mutableSnapshot.value.copy(state = UsbPlaybackState.PAUSED)
             }
             throw cancelled
+        } catch (_: AndroidOutputRouteChanged) {
+            if (sourceCancellationEpoch.get() != requestedEpoch) abortCancelledStart() else abortStart(UsbPlaybackFailure.ROUTE_CHANGED)
         } catch (_: Exception) {
-            abortStart(UsbPlaybackFailure.OUTPUT_FAILED)
+            if(sourceCancellationEpoch.get()!=requestedEpoch)abortCancelledStart()else abortStart(UsbPlaybackFailure.OUTPUT_FAILED)
+        } finally {
+            unregisterReader()
+            if(openingSource===opening)openingSource=null
         }
+    }
+
     }
 
     private suspend fun prepareCommand(releaseOnCancellation: Boolean, prepare: suspend () -> Boolean): Boolean {
@@ -359,6 +370,7 @@ internal class UsbPlaybackController(
     }
 
     suspend fun pause(): Boolean = withContext(Dispatchers.IO) {
+        cancelPendingSource()
         commands.withLock {
             if (quarantined) return@withLock false
             withContext(NonCancellable) {
@@ -553,36 +565,6 @@ internal class UsbPlaybackController(
         }
     }
 
-    /** A live edit owns one PCM boundary, but never the owner's Pause/Stop command lane. */
-    suspend fun setEqualizer(expectedKey:String?,expectedId:Long?,expectedRevision:Long?,config:EqualizerConfig,
-        enabled:Boolean,persist:()->EqualizerPreset?):Boolean=withContext(Dispatchers.IO) {
-        pcmBlocks.withLock {commands.withLock command@{
-            if(expectedKey==null || dacProfileKey!=expectedKey || quarantined ||
-                equalizer?.id!=expectedId || equalizer?.revision!=expectedRevision)return@command false
-            val before=mutableSnapshot.value
-            val live=before.route==PlaybackRoute.DIRECT_USB && before.state in listOf(UsbPlaybackState.PLAYING,UsbPlaybackState.DRAINING)
-            val requested=if(enabled)config else EqualizerConfig()
-            val headroom=before.stream?.takeIf {before.route==PlaybackRoute.DIRECT_USB}?.let {
-                if(requested==EqualizerConfig())EqualizerHeadroom(0f,0.0,false)else equalizerHeadroom(requested,it.outputRate)
-            }
-            if(headroom!=null && headroom.preampDb==null)return@command false
-            val updateLive=live && before.eqProcessed && headroom?.processed==true
-            val nextStart=before.state==UsbPlaybackState.ENDED && headroom?.processed==before.eqProcessed
-            withContext(NonCancellable) {
-                if(!updateLive && !nextStart && !pauseDirectUsbForSetting())return@withContext false
-                val saved=try {persist()?.takeIf {it.config==config}}catch(_:Exception){null} ?: return@withContext false
-                equalizer=saved;eqEnabled=enabled
-                mutableSnapshot.update {it.copy(equalizer=saved,eqEnabled=enabled,
-                    eqProcessed=if(nextStart)it.eqProcessed else updateLive,
-                    eqPreampDb=if(nextStart)it.eqPreampDb else if(updateLive)headroom!!.preampDb!! else 0f)}
-                if(updateLive)try {(output as UsbPlaybackOutput).setEqualizer(requested.bands,headroom!!.preampDb!!)}catch(_:Exception) {
-                    invalidate();return@withContext if(stopWriter())fail(UsbPlaybackFailure.OUTPUT_FAILED)else false
-                }
-                true
-            }
-        }}
-    }
-
     private suspend fun pauseDirectUsbForSetting(): Boolean {
         if (mutableSnapshot.value.route != PlaybackRoute.DIRECT_USB) return true
         val ended = mutableSnapshot.value.state == UsbPlaybackState.ENDED
@@ -597,6 +579,7 @@ internal class UsbPlaybackController(
     }
 
     suspend fun close(): Boolean = withContext(Dispatchers.IO) {
+        cancelPendingSource()
         commands.withLock {
             withContext(NonCancellable) {
                 invalidate()
@@ -610,8 +593,7 @@ internal class UsbPlaybackController(
 
     private fun closedSnapshot() = UsbPlaybackSnapshot(generation, usbPolicy = usbPolicy, followSongRate = followSongRate,
         startVolumeDb = startVolumeDb, volumeLimitDb = volumeLimitDb, usbKeyStepDb = usbKeyStepDb, maxUsbRate = maxUsbRate,
-        dacProfileKey = dacProfileKey, dacProfileName = dacProfileName, levelingMode = levelingMode,
-        eqEnabled = eqEnabled, equalizer = equalizer, crossfeed = crossfeed)
+        dacProfileKey = dacProfileKey, dacProfileName = dacProfileName, levelingMode = levelingMode, crossfeed = crossfeed)
 
     private fun invalidate() {
         mutableSnapshot.value = mutableSnapshot.value.copy(generation = ++generation,
@@ -625,6 +607,11 @@ internal class UsbPlaybackController(
 
     private suspend fun abortStart(reason: UsbPlaybackFailure): Boolean = withContext(NonCancellable) {
         if (stopWriter()) fail(reason) else false
+    }
+
+    private suspend fun abortCancelledStart():Boolean = withContext(NonCancellable) {
+        if(stopWriter())mutableSnapshot.value=mutableSnapshot.value.copy(state=UsbPlaybackState.PAUSED,failure=null)
+        false
     }
 
     private suspend fun stopWriter(): Boolean {
@@ -711,22 +698,31 @@ internal class UsbPlaybackController(
     private suspend fun writeSource(owned: PlaybackOutput, input: PcmReader, session: Long) {
         var failure: UsbPlaybackFailure? = null
         var ended = false
+        val sound = SoundEngine()
+        var lastEqProcessed = false
+        var lastEqPreampDb = 0f
+        var slowestEqNs = 0L
         try {
             val frames = (input.format.sampleRate / 100).coerceIn(1, 4096)
-            val buffer = ByteBuffer.allocateDirect(frames * input.format.channels * 4).order(ByteOrder.LITTLE_ENDIAN)
+            val channels = input.format.channels
+            val width = if (input.floating) 8 else 4
+            val buffer = ByteBuffer.allocateDirect(frames * channels * width).order(ByteOrder.LITTLE_ENDIAN)
             var accepted = 0L
             while (currentCoroutineContext().isActive) {
                 val count = try { input.read(buffer, frames) } catch (cancelled: CancellationException) { throw cancelled }
-                    catch (_: Exception) { failure = UsbPlaybackFailure.SOURCE_READ_FAILED; break }
+                    catch (_: Exception) { -1 }
                 currentCoroutineContext().ensureActive()
-                if (count !in 0..frames) { failure = UsbPlaybackFailure.SOURCE_READ_FAILED; break }
-                if (count == 0) {
+                val readFailed = count !in 0..frames
+                if (readFailed) failure = UsbPlaybackFailure.SOURCE_READ_FAILED
+                if (count == 0 || readFailed) {
+                    if (readFailed && accepted == 0L) break
                     pcmBlocks.withLock {
                         currentCoroutineContext().ensureActive()
+                        // A bad read cannot invalidate PCM that was already checked and queued.
                         mutableSnapshot.update { if (it.generation == session) it.copy(state = UsbPlaybackState.DRAINING) else it }
                         val drained = owned.drain()
                         currentCoroutineContext().ensureActive()
-                        failure = healthFailure(owned, session) ?: if (drained) null else UsbPlaybackFailure.DRAIN_UNVERIFIED
+                        failure = healthFailure(owned, session) ?: failure ?: if (drained) null else UsbPlaybackFailure.DRAIN_UNVERIFIED
                         currentCoroutineContext().ensureActive()
                         ended = failure == null
                     }
@@ -736,15 +732,27 @@ internal class UsbPlaybackController(
                     failure = healthFailure(owned, session)
                     currentCoroutineContext().ensureActive()
                     if(failure!=null)return@withLock false
-                    val pcm = buffer.duplicate().apply { limit(count * input.format.channels * 4) }.slice().order(ByteOrder.LITTLE_ENDIAN)
-                    val written = owned.write(pcm, count)
+                    val pcm = buffer.duplicate().apply { limit(count * channels * width) }.slice().order(ByteOrder.LITTLE_ENDIAN)
+                    // Every output gets the same EQ here, before the Android/Direct USB split.
+                    if (input.format is TrackPcmFormat) {
+                        val started = System.nanoTime()
+                        sound.process(pcm, count, channels, input.format.sampleRate, SoundSettings.config.value, floating = input.floating)
+                        slowestEqNs = maxOf(slowestEqNs, System.nanoTime() - started)
+                        if (sound.active != lastEqProcessed || sound.gainDb != lastEqPreampDb) {
+                            lastEqProcessed = sound.active; lastEqPreampDb = sound.gainDb
+                            mutableSnapshot.update { if (it.generation == session) it.copy(eqProcessed = sound.active, eqPreampDb = sound.gainDb) else it }
+                        }
+                    }
+                    val written = if (input.floating) owned.writeFloating(pcm, count) else owned.write(pcm, count)
                     currentCoroutineContext().ensureActive()
                     if (written != count) {
                         failure = healthFailure(owned, session) ?: UsbPlaybackFailure.WRITE_FAILED
                         false
                     }else {
                         accepted = Math.addExact(accepted, written.toLong())
-                        mutableSnapshot.update { if (it.generation == session) it.copy(framesAccepted = accepted) else it }
+                        val decoderClips = input.decoderClippedSamples
+                        mutableSnapshot.update { if (it.generation == session) it.copy(framesAccepted = accepted,
+                            decoderClippedSamples = decoderClips) else it }
                         true
                     }
                 }
@@ -753,9 +761,12 @@ internal class UsbPlaybackController(
         } catch (_: CancellationException) {
             // The command lane already owns stop/join and the next state.
         } catch (_: Exception) {
-            failure = UsbPlaybackFailure.OUTPUT_FAILED
+            if (failure == null) failure = UsbPlaybackFailure.OUTPUT_FAILED
         }
         if (failure == null && !ended) return
+        // runCatching: JVM tests run without Android's Log.
+        if (failure != null) runCatching { android.util.Log.w("UsbPlayback", "stopped: $failure, ${runCatching { owned.stats() }.getOrNull()}, " +
+            "eq ${if (sound.active) "on" else "off"}, slowest eq chunk ${slowestEqNs / 1000} us of 10000 us") }
         // Cleanup cannot be part of the writer job: pause/close joins it while holding commands.
         scope.launch {
             commands.withLock {
@@ -777,17 +788,27 @@ internal class UsbPlaybackController(
         }
     }
 
-    private fun planFailure(source: PcmFormat, plan: PlaybackPlan?, allowConversion: Boolean, maxRate:Int?=null): UsbPlaybackFailure? {
+    private fun planFailure(source: PcmFormat, plan: PlaybackPlan?, allowConversion: Boolean, maxRate:Int?=null,
+        crossfed:Boolean=false): UsbPlaybackFailure? {
         if (plan == null || plan.outputRate <= 0 || plan.dacBits !in 1..32) return UsbPlaybackFailure.UNSUPPORTED_FORMAT
         if(source is TrackPcmFormat && maxRate!=null && plan.outputRate>maxRate)return UsbPlaybackFailure.UNSUPPORTED_FORMAT
         val resampled = plan.outputRate != source.sampleRate
         val unchanged = !resampled && plan.dacBits >= source.significantBits && !plan.processed
         if (plan.resampled != resampled || plan.bitPerfect != unchanged) return UsbPlaybackFailure.STREAM_MISMATCH
+        // The saved Crossfeed setting is the user's own change to the sound, like the EQ: Strict plays it and reports it as
+        // processed. It authorizes only that processing; a rate or precision change still needs permission.
+        val chosenFeed = plan.processed && crossfed
+        val ownProcessing = !plan.processed || chosenFeed
         // The saved "Follow song rate: off" choice authorizes only the rate reduction; other conversions still need permission.
         val chosenRate = maxRate!=null && source is TrackPcmFormat && source.sampleRate>maxRate && plan.outputRate < source.sampleRate &&
-            plan.outputRate <= maxRate && plan.dacBits >= source.significantBits && !plan.processed
-        return if (!allowConversion && (!(unchanged || chosenRate) || !source.strictEligible)) UsbPlaybackFailure.CONVERSION_REQUIRED else null
+            plan.outputRate <= maxRate && plan.dacBits >= source.significantBits && ownProcessing
+        val chosen = !resampled && plan.dacBits >= source.significantBits && ownProcessing
+        return if (!allowConversion && (!(chosen || chosenRate) || !source.strictEligible)) UsbPlaybackFailure.CONVERSION_REQUIRED else null
     }
+
+    /** The stream changes nothing but the user's own Crossfeed: Strict still treats songs of this format as playable. */
+    private fun onlyCrossfeed(source: PcmFormat, plan: PlaybackPlan?): Boolean = plan != null && plan.processed &&
+        crossfeed != Crossfeed.OFF && source.channels == 2 && !plan.resampled && plan.dacBits >= source.significantBits
 
     private fun streamFailure(source: PcmFormat, plan: PlaybackPlan, stream: StreamInfo): UsbPlaybackFailure? {
         val format = stream.format

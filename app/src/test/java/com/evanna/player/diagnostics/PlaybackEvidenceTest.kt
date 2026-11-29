@@ -6,6 +6,15 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PlaybackEvidenceTest {
+    @Test fun ordinaryUsbDetachIsDistinctFromAnUnexpectedTransportDisconnect() {
+        val stopped = UsbPlaybackSnapshot(state = UsbPlaybackState.ERROR, deviceId = 7,
+            route = PlaybackRoute.DIRECT_USB, failure = UsbPlaybackFailure.DISCONNECTED,
+            stats = StreamStats(3, 0, 0, true))
+        assertTrue(confirmedUsbDetach(stopped) { false })
+        assertFalse(confirmedUsbDetach(stopped) { it == 7 })
+        assertFalse(confirmedUsbDetach(stopped.copy(deviceId = null)) { false })
+        assertFalse(confirmedUsbDetach(stopped.copy(failure = UsbPlaybackFailure.TRANSFER_FAILED)) { false })
+    }
     @Test fun androidEvidenceNeverClaimsUsbVerificationOrPhysicalPrecision() {
         val snapshot = UsbPlaybackSnapshot(route = PlaybackRoute.ANDROID, state = UsbPlaybackState.PLAYING,
             source = PcmFixture(48000, 24, 2), androidStream = AndroidOutputInfo(48000, 2, 2))
@@ -46,10 +55,24 @@ class PlaybackEvidenceTest {
         assertEquals("USB_HARDWARE", fields[ReportField.VOLUME_CONTROL])
         assertEquals("ANDROID_SYSTEM", playbackSignalFields(snapshot.copy(route = PlaybackRoute.ANDROID))[ReportField.POLICY])
     }
+    @Test fun reportsSayWhatChangedTheSound() {
+        val snapshot = UsbPlaybackSnapshot(route = PlaybackRoute.DIRECT_USB, crossfeed = com.evanna.player.equalizer.Crossfeed.STRONG,
+            crossfeedProcessed = true, eqProcessed = true, plan = PlaybackPlan(44100, 24, false, false, true))
+        val fields = Incident("sound", IncidentKind.HANDLED_FAILURE, 1, playbackSignalFields(snapshot)).safeFields()
+        assertEquals("STRONG", fields[ReportField.CROSSFEED])
+        assertEquals("true", fields[ReportField.CROSSFEED_PROCESSED])
+        assertEquals("true", fields[ReportField.EQ_PROCESSED])
+        assertEquals("true", fields[ReportField.PLANNED_PROCESSED])
+        val android = playbackSignalFields(snapshot.copy(route = PlaybackRoute.ANDROID, plan = null))
+        assertNull(android[ReportField.CROSSFEED]); assertNull(android[ReportField.PLANNED_PROCESSED])
+        assertEquals("UNKNOWN", Incident("bad", IncidentKind.HANDLED_FAILURE, 1, mapOf(ReportField.CROSSFEED to "content://x")).safeFields()[ReportField.CROSSFEED])
+    }
     @Test fun originalSourceAndLiveReadinessGateBitPerfectEvidence() {
         val clean = UsbPlaybackSnapshot(state = UsbPlaybackState.PLAYING, source = PcmFixture(44100, 24, 2),
-            stream = stream, readiness = UsbPlaybackReadiness(true, true, true), route = PlaybackRoute.DIRECT_USB)
+            stream = stream, stats = com.truesample.usbaudio.StreamStats(10, 0, 0, false),
+            readiness = UsbPlaybackReadiness(true, true, true), route = PlaybackRoute.DIRECT_USB)
         assertEquals("true", playbackSignalFields(clean)[ReportField.BIT_PERFECT_ELIGIBLE])
+        assertEquals("false", playbackSignalFields(clean.copy(stats = null))[ReportField.BIT_PERFECT_ELIGIBLE])
         assertEquals("false", playbackSignalFields(clean.copy(state = UsbPlaybackState.PAUSED))[ReportField.BIT_PERFECT_ELIGIBLE])
         assertEquals("false", playbackSignalFields(clean.copy(readiness = UsbPlaybackReadiness()))[ReportField.BIT_PERFECT_ELIGIBLE])
         val processed = TrackPcmFormat(44100, 32, 2, null, "MP3", false, 2000000)

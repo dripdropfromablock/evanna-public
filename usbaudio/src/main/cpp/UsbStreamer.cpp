@@ -2,6 +2,7 @@
 // Modified for Evanna (2026-11-03): PCM starts after a two-transfer buffer so a converted first chunk cannot underrun.
 // Modified for Evanna (2026-11-04): effect planning and finite/clipping checks before float conversion.
 // Modified for Evanna (2026-11-05): stereo crossfeed after the equalizer, planned and reported as processing.
+// Modified for Evanna (2026-11-13): equalizer removed; the app's sound engine processes PCM before write().
 #include "UsbStreamer.h"
 
 #include <libusb.h>
@@ -11,6 +12,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <limits>
 
 #include "Log.h"
 #include "samplerate.h"
@@ -29,6 +31,7 @@ constexpr int kFeedbackTransfers = 2;
 constexpr int kFeedbackPackets = 4;
 constexpr uint32_t kTransferMillis = 10;   // audio per transfer
 constexpr uint32_t kRingMillis = 500;      // decoded audio buffered ahead of USB
+constexpr int kBadTransfersInARow = 3;     // transfers with dropped packets, back to back, before the stream stops
 constexpr auto kDrainTimeout = std::chrono::milliseconds(1500);
 // Diagnostic bounds proposed in the engineering guide; physical DAC timing remains to be measured.
 constexpr int64_t kFirstFeedbackMs = 1000;
@@ -202,18 +205,15 @@ bool UsbStreamer::start(uint32_t sampleRate, uint32_t sourceBits, uint32_t chann
     } else {
         maxPushFrames_ = chunkFrames;
     }
-    // Float path (resampler, equalizer and/or crossfeed). Always ready: the EQ can be switched on mid-song.
+    // Float path (resampler and/or crossfeed). Always ready: crossfeed can be switched on mid-song.
     resampleIn_.resize(chunkFrames * channels);
     resampledInt_.resize(std::max(maxPushFrames_, chunkFrames) * channels);
     outputRate_ = outRate;
     {
-        std::lock_guard<std::mutex> lock(eqMutex_);
-        eq_.configure(eqBands_, eqPreampDb_, outRate, channels);
-        eq_.reset();  // new stream: no memory of the previous song
+        std::lock_guard<std::mutex> lock(cfMutex_);
         cf_.configure(cfCutHz_, cfFeedDb_, outRate, channels);
-        cf_.reset();
-        eqDirty_ = false;
-        eqActiveFlag_ = eq_.active();
+        cf_.reset();  // new stream: no memory of the previous song
+        cfDirty_ = false;
     }
 
     channels_ = channels;
@@ -262,7 +262,10 @@ bool UsbStreamer::start(uint32_t sampleRate, uint32_t sourceBits, uint32_t chann
     trailingUnderruns_ = 0;
     underruns_ = 0;
     transferErrors_ = 0;
+    badTransfersInARow_ = 0;
+    dropReports_ = 0;
     clippedSamples_ = 0;
+    droppedPackets_ = 0;
     primed_ = false;
     feedbackRequired_ = f.syncType == uac::SyncType::Async;
     feedbackSeen_ = false;
@@ -321,7 +324,7 @@ bool UsbStreamer::start(uint32_t sampleRate, uint32_t sourceBits, uint32_t chann
     info.deviceRate = deviceRate;
     info.subslotBytes = f.subslotBytes;
     info.bitResolution = f.bitResolution;
-    info.processed = eq_.active() || cf_.active();
+    info.processed = cf_.active();
     info.bitPerfect = lossless && !info.processed;
     info.resampled = resampling;
     LOGI("streaming %u Hz %u-bit source -> %u Hz, alt %u (%u-bit in %u-byte slots)%s%s, %u packets/s", sampleRate,
@@ -337,12 +340,10 @@ bool UsbStreamer::plan(uint32_t sampleRate, uint32_t sourceBits, uint32_t channe
         return false;
     }
     auto processing = [&](uint32_t rate) {
-        std::lock_guard<std::mutex> lock(eqMutex_);
-        uac::Equalizer preview;
-        preview.configure(eqBands_, eqPreampDb_, rate, channels);
+        std::lock_guard<std::mutex> lock(cfMutex_);
         uac::Crossfeed crossfeed;
         crossfeed.configure(cfCutHz_, cfFeedDb_, rate, channels);
-        return preview.active() || crossfeed.active();
+        return crossfeed.active();
     };
     auto fits = [&](const uac::OutputFormat& f, uint32_t rate) {
         return f.channels == channels && fitsBandwidth(f, rate);
@@ -663,6 +664,7 @@ void UsbStreamer::fillTransfer(libusb_transfer* t) {
             std::lock_guard<std::mutex> flow(flowMutex_);
             got = volumeVerified_ && (primed_ || inputEnded_) ? ring_->read(buf + offset, want) : 0;
             if (got < want && primed_ && volumeVerified_) {
+                if (underruns_ == 0) LOGE("underrun: wanted %zu bytes, ring had %zu, input ended %d", want, got, int(inputEnded_.load()));
                 ++underruns_;
                 ++trailingUnderruns_;
             }
@@ -685,31 +687,48 @@ void UsbStreamer::onTransferDone(libusb_transfer* t) {
     const uint64_t pcmFrames = known ? self->transferPcmFrames_[index] : 0;
     if (!known) self->failTransfer();
     else self->transferPcmFrames_[index] = 0;
-    if (self->streaming_ && self->feedbackRequired_ && self->feedbackExpired(monotonicMs())) self->failTransfer();
+    if (self->streaming_ && self->feedbackRequired_ && self->feedbackExpired(monotonicMs())) self->failTransfer("feedback stale");
     bool resubmit = false;
     bool completed = false;
     switch (t->status) {
-        case LIBUSB_TRANSFER_COMPLETED:
+        case LIBUSB_TRANSFER_COMPLETED: {
             completed = known;
+            int bad = 0;
+            int first = -1;
             for (int i = 0; i < t->num_iso_packets; ++i) {
                 const auto& packet = t->iso_packet_desc[i];
                 if (packet.status != LIBUSB_TRANSFER_COMPLETED || packet.actual_length != packet.length) {
-                    self->failTransfer();
+                    if (bad++ == 0) first = i;
+                }
+            }
+            if (bad == 0) {
+                self->badTransfersInARow_ = 0;
+            } else {
+                // Isochronous USB may drop a packet now and then (seen on a Xiaomi host: status 1, 0 bytes sent).
+                // One lost packet is a gap of one USB microframe, so play on; stop only when drops persist.
+                const auto& p = t->iso_packet_desc[first];
+                self->droppedPackets_ += uint64_t(bad);
+                self->droppedSinceOpen_ += uint64_t(bad);
+                if (self->dropReports_++ < 20)
+                    LOGW("iso: %d of %d packets dropped (packet %d: status %d, sent %u of %u)", bad, t->num_iso_packets, first,
+                         int(p.status), p.actual_length, p.length);
+                if (bad > t->num_iso_packets / 4 || ++self->badTransfersInARow_ >= kBadTransfersInARow) {
+                    self->failTransfer("iso packets", bad);
                     completed = false;
-                    break;
                 }
             }
             resubmit = self->streaming_;
             break;
+        }
         case LIBUSB_TRANSFER_NO_DEVICE:
             self->disconnected_ = true;
             self->streaming_ = false;
             break;
         case LIBUSB_TRANSFER_CANCELLED:
-            if (self->streaming_) self->failTransfer();
+            if (self->streaming_) self->failTransfer("cancelled");
             break;
         default:
-            self->failTransfer();
+            self->failTransfer("transfer status", int(t->status));
             break;
     }
     if (resubmit) {
@@ -724,7 +743,7 @@ void UsbStreamer::onTransferDone(libusb_transfer* t) {
         }
         LOGE("resubmit failed: %s", libusb_error_name(rc));
         if (rc == LIBUSB_ERROR_NO_DEVICE) self->disconnected_ = true;
-        self->failTransfer();
+        self->failTransfer("resubmit", rc);
     }
     if (completed) self->framesCompleted_ += pcmFrames;
     --self->inFlight_;
@@ -744,8 +763,9 @@ void UsbStreamer::eventLoop() {
     eventThreadFinished_ = true;
 }
 
-void UsbStreamer::failTransfer() {
-    ++transferErrors_;
+void UsbStreamer::failTransfer(const char* why, int detail) {
+    // Only the first failure of a stream is logged; later ones follow from it.
+    if (transferErrors_.fetch_add(1) == 0) LOGE("transfer failed: %s (%d)", why, detail);
     streaming_ = false;
     spaceCv_.notify_all();
 }
@@ -767,18 +787,17 @@ long UsbStreamer::write(const int32_t* pcm, size_t frames) {
     const size_t channels = channels_;
     const size_t chunkFrames = resampleIn_.size() / channels;
     for (size_t done = 0; done < frames;) {
-        applyPendingEqualizer();
+        applyPendingCrossfeed();
         const size_t n = std::min(chunkFrames, frames - done);
         const int32_t* src = pcm + done * channels;
         bool ok;
-        if (!resampler_ && !eq_.active() && !cf_.active()) {
+        if (!resampler_ && !cf_.active()) {
             ok = push(src, n, ditherIntegerPath_);  // untouched samples: bit-perfect when the format allows
         } else {
             src_int_to_float_array(src, resampleIn_.data(), int(n * channels));
             if (resampler_) {
                 ok = resampleAndPush(n, false);
             } else {
-                if (eq_.active()) eq_.process(resampleIn_.data(), n);
                 cf_.process(resampleIn_.data(), n);
                 ok = pushProcessedFloat(resampleIn_.data(), n);
             }
@@ -789,32 +808,52 @@ long UsbStreamer::write(const int32_t* pcm, size_t frames) {
     return long(frames);
 }
 
-void UsbStreamer::setEqualizer(const std::vector<uac::EqBand>& bands, double preampDb) {
-    std::lock_guard<std::mutex> lock(eqMutex_);
-    eqBands_ = bands;
-    eqPreampDb_ = preampDb;
-    eqDirty_ = true;
+long UsbStreamer::writeFloating(const double* pcm, size_t frames) {
+    if (inputEnded_ || !volumeVerified()) return -1;
+    if (frames > 0) wrotePcm_ = true;
+    const size_t channels = channels_;
+    const size_t chunkFrames = resampleIn_.size() / channels;
+    for (size_t done = 0; done < frames;) {
+        applyPendingCrossfeed();
+        const size_t n = std::min(chunkFrames, frames - done);
+        const double* src = pcm + done * channels;
+        const size_t samples = n * channels;
+        if (resampler_ || cf_.active()) {
+            for (size_t i = 0; i < samples; ++i) {
+                const double sample = src[i];
+                if (!std::isfinite(sample) || std::abs(sample) > std::numeric_limits<float>::max()) return -1;
+                resampleIn_[i] = static_cast<float>(sample);
+            }
+            if (resampler_) {
+                if (!resampleAndPush(n, false)) return -1;
+            } else {
+                cf_.process(resampleIn_.data(), n);
+                if (!pushProcessedFloat(resampleIn_.data(), n)) return -1;
+            }
+        } else {
+            const auto inspected = uac::quantizeFloat64(src, resampledInt_.data(), samples);
+            clippedSamples_ += inspected.clipped;
+            if (!inspected.finite || !push(resampledInt_.data(), n, true)) return -1;
+        }
+        done += n;
+    }
+    return long(frames);
 }
-
-bool UsbStreamer::equalizerActive() const { return eqActiveFlag_; }
 
 void UsbStreamer::setCrossfeed(double cutHz, double feedDb) {
-    std::lock_guard<std::mutex> lock(eqMutex_);
+    std::lock_guard<std::mutex> lock(cfMutex_);
     cfCutHz_ = cutHz;
     cfFeedDb_ = feedDb;
-    eqDirty_ = true;
+    cfDirty_ = true;
 }
 
-// Runs on the writing thread only, between chunks, so filters never change mid-buffer.
-void UsbStreamer::applyPendingEqualizer() {
-    if (!eqDirty_.load(std::memory_order_acquire)) return;
-    std::lock_guard<std::mutex> lock(eqMutex_);
-    eq_.configure(eqBands_, eqPreampDb_, outputRate_, channels_);
+// Runs on the writing thread only, between chunks, so the filter never changes mid-buffer.
+void UsbStreamer::applyPendingCrossfeed() {
+    if (!cfDirty_.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lock(cfMutex_);
     cf_.configure(cfCutHz_, cfFeedDb_, outputRate_, channels_);
-    eqDirty_ = false;
-    eqActiveFlag_ = eq_.active();
-    LOGI("equalizer %s: %zu bands, preamp %.1f dB; crossfeed %s", eq_.active() ? "on" : "off", eqBands_.size(),
-         eqPreampDb_, cf_.active() ? "on" : "off");
+    cfDirty_ = false;
+    LOGI("crossfeed %s", cf_.active() ? "on" : "off");
 }
 
 bool UsbStreamer::resampleAndPush(size_t frames, bool endOfInput) {
@@ -834,7 +873,8 @@ bool UsbStreamer::resampleAndPush(size_t frames, bool endOfInput) {
             return false;
         }
         if (d.output_frames_gen > 0) {
-            if (eq_.active()) eq_.process(resampleOut_.data(), size_t(d.output_frames_gen));
+            float* out = resampleOut_.data();
+            for (long i = 0, n = d.output_frames_gen * channels; i < n; ++i) out[i] *= kResampleHeadroom;
             cf_.process(resampleOut_.data(), size_t(d.output_frames_gen));
             if (!pushProcessedFloat(resampleOut_.data(), size_t(d.output_frames_gen))) return false;
         }
@@ -895,7 +935,7 @@ bool UsbStreamer::drainHealthy() const {
 
 bool UsbStreamer::drainWorkAllowed() {
     if (inputEnded_ && std::chrono::steady_clock::now() >= drainDeadline_) {
-        failTransfer();
+        failTransfer("drain timeout");
         return false;
     }
     return true;
@@ -1116,5 +1156,6 @@ bool UsbStreamer::setVolume(int32_t value) {
 
 UsbStreamer::Stats UsbStreamer::stats() const {
     return Stats{framesSent_.load(), underruns_.load(), transferErrors_.load(), disconnected_.load(),
-        framesQueued_.load(), framesCompleted_.load(), inputEnded_.load(), clippedSamples_.load()};
+        framesQueued_.load(), framesCompleted_.load(), inputEnded_.load(), clippedSamples_.load(),
+        droppedPackets_.load(), droppedSinceOpen_.load()};
 }

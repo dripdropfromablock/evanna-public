@@ -29,6 +29,20 @@ Copyright (c) 2012-2016, Erik de Castro Lopo <erikd@mega-nerd.com>
 License: BSD 2-Clause (licenses/libsamplerate-BSD-2-Clause.txt)
 Linked into the USB audio module.
 
+Backdrop 2.0.0 (Liquid Glass effects)
+Copyright 2025 Kyant0.
+Source: https://github.com/Kyant0/AndroidLiquidGlass
+License: Apache License 2.0 (licenses/Apache-2.0.txt)
+Vendored as source in com.evanna.player.ui.glass.backdrop, by way of BitChord
+(below), which added a backdrop resolution scale. Only the package was renamed.
+
+BitChord
+Copyright the BitChord contributors.
+Source: https://github.com/kushagrasinghx/BitChord
+License: GNU General Public License 3.0 (licenses/Evanna-GPL-3.0.txt)
+The continuous-corner and squircle-pill shapes and the vendored Backdrop copy
+come from BitChord; the glass settings values follow its measurements.
+
 AndroidX Activity and Jetpack Compose
 Source: https://android.googlesource.com/platform/frameworks/support/
 License: Apache License 2.0 (licenses/Apache-2.0.txt)
@@ -44,10 +58,31 @@ Source: https://github.com/google/guava
 License: Apache License 2.0 (licenses/Apache-2.0.txt)
 Transitive futures/collection support for AndroidX Media3.
 
+OkHttp 5.4.0 and Okio
+Copyright Block, Inc., Square, Inc. and their contributors.
+Sources: https://github.com/square/okhttp and https://github.com/square/okio
+License: Apache License 2.0 (licenses/Apache-2.0.txt)
+
+SMBJ 0.15.0 and ASN-One 0.6.0: Apache-2.0.
+Sources: https://github.com/hierynomus/smbj and https://github.com/hierynomus/asn-one
+MBassador 1.3.2 and SLF4J API 2.0.18: MIT.
+Licenses: licenses/MBassador-MIT.txt and licenses/SLF4J-MIT.txt.
+Sources: https://github.com/bennidi/mbassador and https://github.com/qos-ch/slf4j
+Bouncy Castle bcprov-jdk18on 1.85.2: Bouncy Castle License.
+License: licenses/Bouncy-Castle.txt.
+Source and license: https://www.bouncycastle.org/about/license/
+Used for cancellable server metadata and audio byte requests.
+
 Kotlin standard library and kotlinx.coroutines
 Copyright JetBrains s.r.o. and Kotlin Programming Language contributors.
 Sources: https://github.com/JetBrains/kotlin and https://github.com/Kotlin/kotlinx.coroutines
 License: Apache License 2.0 (licenses/Apache-2.0.txt)
+
+EasyList ad-server domains
+Attribution: The EasyList authors (https://easylist.to/).
+Source: https://github.com/easylist/easylist/blob/096b9a690e709ef13c2ffb9549654162470e6218/easylist/easylist_adservers.txt
+License: GNU General Public License version 3 or later (licenses/Evanna-GPL-3.0.txt).
+Evanna extracted unqualified hostname rules and added three common ad domains.
 
 The source tree includes corresponding Evanna/JNI code, retained LGPL sources,
 build configuration and library replacement instructions. Distribute the exact
@@ -68,6 +103,14 @@ The bounded local check decodes WAV/AIFF/FLAC/ALAC/MP3/AAC/Vorbis/Opus without p
 libswresample is required internally by the native Opus decoder; Evanna's JNI
 bridge does not resample decoded audio to a DAC rate. Lossy/floating PCM is
 labelled as processed S32 with unknown original integer precision.
+
+jsoup 1.24.1
+Source: https://jsoup.org/
+License: MIT (licenses/jsoup-MIT.txt).
+
+Android core library desugaring 2.1.5 (NIO)
+Source: https://github.com/google/desugar_jdk_libs
+License: GPL-2.0 with Classpath Exception (licenses/desugar-jdk-libs.txt).
 
 No online provider SDK, telemetry SDK, or cloud crash SDK is included.
 

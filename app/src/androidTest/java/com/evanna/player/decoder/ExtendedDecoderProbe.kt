@@ -93,9 +93,22 @@ internal object ExtendedDecoderProbe {
                     val buffer = ByteBuffer.allocateDirect(4).order(ByteOrder.LITTLE_ENDIAN)
                     check(decoder.readPcm(buffer, 1) == 1 && buffer.getInt(0) == expected[2])
                 }
-                for (variant in listOf("nan", "infinity")) open(file("$variant-f$bits.wav")).use { decoder ->
-                    expectIo { readAll(decoder, 3) }
-                    expectIo { decoder.readPcm(ByteBuffer.allocateDirect(4).order(ByteOrder.LITTLE_ENDIAN), 1) }
+                open(file("finite-f$bits.wav")).use { decoder ->
+                    val buffer = ByteBuffer.allocateDirect(expected.size * 8).order(ByteOrder.LITTLE_ENDIAN)
+                    check(decoder.readPcm(buffer, expected.size, floating = true) == expected.size)
+                    check(buffer.getDouble(0) == -2.0 && buffer.getDouble((expected.size - 1) * 8) == 2.0)
+                    check(decoder.stats().clippedSamples == 0L && decoder.stats().quantizedSamples == 0L)
+                }
+                for (variant in listOf("nan", "infinity")) {
+                    open(file("$variant-f$bits.wav")).use { decoder ->
+                        expectIo { readAll(decoder, 3) }
+                        expectIo { decoder.readPcm(ByteBuffer.allocateDirect(4).order(ByteOrder.LITTLE_ENDIAN), 1) }
+                    }
+                    open(file("$variant-f$bits.wav")).use { decoder ->
+                        val buffer = ByteBuffer.allocateDirect(24).order(ByteOrder.LITTLE_ENDIAN)
+                        expectIo { decoder.readPcm(buffer, 3, floating = true) }
+                        expectIo { decoder.readPcm(buffer, 1, floating = true) }
+                    }
                 }
             }
             // Exercise exact integer preservation and EOF reset through the new seek path too.
@@ -156,7 +169,7 @@ internal object ExtendedDecoderProbe {
                     check(!worker.isAlive && error.get() == null) { "Concurrent read/close failed" }
                 } finally { decoder.close() }
             }
-            return "MP3/AAC/Vorbis/Opus matched desktop reference length and bounded error; 384 kHz TTA whole-frame decode and seek passed; DSF and DSDIFF DSD64 decoded identically to converted 352.8 kHz PCM without clipping; exact seek slices, long indexed WAV seek, failed-seek rollback, lossless seeking, float rounding/clipping/non-finite rejection and 20 concurrent read/seek/close runs passed. No audio output opened."
+            return "MP3/AAC/Vorbis/Opus matched desktop reference length and bounded error; 384 kHz TTA whole-frame decode and seek passed; DSF and DSDIFF DSD64 decoded identically to converted 352.8 kHz PCM without clipping; exact seek slices, long indexed WAV seek, failed-seek rollback, lossless seeking, float headroom, diagnostic S32 rounding/clipping and non-finite rejection and 20 concurrent read/seek/close runs passed. No audio output opened."
         } finally { directory.listFiles()?.forEach { it.delete() }; directory.delete() }
     }
 

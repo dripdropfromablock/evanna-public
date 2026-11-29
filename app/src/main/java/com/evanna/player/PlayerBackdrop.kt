@@ -15,8 +15,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.MotionDurationScale
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
@@ -26,15 +29,20 @@ import androidx.compose.ui.unit.IntSize
 import kotlinx.coroutines.delay
 import kotlin.math.max
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 /**
- * Now Playing's moving backdrop (plan task U2): three blurred, saturated copies of the cover turning slowly, drawn on a
- * tiny buffer and stretched to fill the sheet. Android 11 has no RenderEffect, so the blur runs on the CPU. Turn times
- * and directions follow the UI spec; sizes and offsets follow the mockup. A cover-dependent scrim keeps white text
- * readable (DESIGN.md contrast floor).
+ * Now Playing's backdrop (plan task U2): three blurred, saturated copies of the cover, drawn on a tiny buffer and
+ * stretched to fill the sheet. Android 11 has no RenderEffect, so the blur runs on the CPU. Turn directions follow the
+ * UI spec; sizes and offsets follow the mockup. A cover-dependent scrim keeps white text readable (DESIGN.md contrast floor).
+ *
+ * The layers drift when there is a reason to (the sheet opening, a new cover) and then come to rest, rather than turning
+ * for as long as the sheet is open (docs/ui-plan-liquid-glass.md, phase 0). Turning forever re-blurred the buffer and
+ * redrew the sheet 24 times a second, which was most of what the M30s spent while Now Playing sat open. Once settled
+ * no more frames are drawn at all; the still frame looks the same.
  */
 @Composable
-internal fun PlayerBackdrop(cover: Bitmap?, lightLook: Boolean, modifier: Modifier = Modifier) {
+internal fun PlayerBackdrop(cover: Bitmap?, lightLook: Boolean, modifier: Modifier = Modifier, calm: () -> BackdropCalm? = { null }) {
     val context = LocalContext.current
     val durationScale = rememberCoroutineScope().coroutineContext[MotionDurationScale]?.scaleFactor ?: 1f
     BoxWithConstraints(modifier) {
@@ -42,37 +50,50 @@ internal fun PlayerBackdrop(cover: Bitmap?, lightLook: Boolean, modifier: Modifi
         val buffer = backdropBufferSize(constraints.maxWidth, constraints.maxHeight, dpi)
         val renderer = remember(cover, buffer, lightLook) { cover?.let { BackdropRenderer(it, buffer, lightLook) } }
         var outgoing by remember { mutableStateOf<ImageBitmap?>(null) }
+        var outgoingAverage by remember { mutableStateOf(BACKDROP_PLACEHOLDER) }
         var fade by remember { mutableFloatStateOf(1f) }
         var fadeElapsedMs by remember(renderer) { mutableDoubleStateOf(0.0) }
-        var phaseMs by remember(renderer) { mutableDoubleStateOf(0.0) }
         var frame by remember { mutableIntStateOf(0) }
         // A new cover fades in over the last frame of the old one.
-        DisposableEffect(renderer) { onDispose { outgoing = renderer?.snapshot(); fade = 0f } }
+        DisposableEffect(renderer) {
+            onDispose {
+                outgoing = renderer?.snapshot()
+                outgoingAverage = renderer?.average ?: BACKDROP_PLACEHOLDER
+                fade = 0f
+            }
+        }
         LaunchedEffect(renderer, durationScale) {
             if (renderer == null || durationScale == 0f) {
                 outgoing = null
                 return@LaunchedEffect
             }
-            val powerScale = if (context.getSystemService(PowerManager::class.java)?.isPowerSaveMode == true) 2.1f else 1f
+            // Battery saver skips the drift: the rest pose is drawn once.
+            val powerSave = context.getSystemService(PowerManager::class.java)?.isPowerSaveMode == true
             val guard = BackdropFrameGuard()
             var previousFrame = SystemClock.uptimeMillis()
-            // Frames stop by themselves while the sheet is closed, the app is in the background or the screen is off.
+            var driftMs = if (powerSave) BACKDROP_DRIFT_MS.toDouble() else 0.0
+            var drawnPhase = 0L  // the renderer drew phase 0 when it was made
+            // Frames stop once the drift has settled and any cross-fade is done; the sheet's content leaves composition
+            // while it is closed, so opening it again starts a new drift.
             while (true) {
                 val now = withFrameMillis { SystemClock.uptimeMillis() }
                 val elapsed = (now - previousFrame).toDouble() / durationScale
                 previousFrame = now
-                phaseMs += elapsed / powerScale
+                driftMs = minOf(BACKDROP_DRIFT_MS.toDouble(), driftMs + elapsed)
                 if (outgoing != null) {
                     fadeElapsedMs += elapsed
                     fade = backdropFade(fadeElapsedMs.toLong())
                     if (fade >= 1f) outgoing = null
                 }
-                if (!guard.holding(now)) {
+                val phase = backdropDriftPhase(driftMs.toLong())
+                if (phase != drawnPhase && !guard.holding(now)) {
                     val began = SystemClock.currentThreadTimeMillis()  // CPU time, so other apps' work does not count
-                    renderer.render(phaseMs.toLong())
+                    renderer.render(phase)
                     guard.record(SystemClock.currentThreadTimeMillis() - began, now)
+                    drawnPhase = phase
                     frame++
                 }
+                if (backdropSettled(driftMs.toLong()) && phase == drawnPhase && outgoing == null) break
                 when {
                     outgoing != null -> Unit               // the cross-fade moves every frame
                     guard.holding(now) -> delay(1_000)     // a slow phone: hold still, then try again
@@ -88,9 +109,21 @@ internal fun PlayerBackdrop(cover: Bitmap?, lightLook: Boolean, modifier: Modifi
             outgoing?.let {
                 drawImage(it, IntOffset.Zero, IntSize(it.width, it.height), IntOffset.Zero, target, alpha = 1f - fade, filterQuality = FilterQuality.Low)
             }
+            calm()?.takeIf { it.alpha > 0f && it.to > 0f }?.let { zone ->
+                val average = renderer?.average ?: BACKDROP_PLACEHOLDER
+                val color = if (outgoing != null) lerp(outgoingAverage, average, fade) else average
+                drawRect(Brush.verticalGradient(0f to color, 1f to color.copy(alpha = 0f), startY = zone.from, endY = zone.to),
+                    size = Size(size.width, zone.to), alpha = zone.alpha.coerceIn(0f, 1f))
+            }
         }
     }
 }
+
+/**
+ * Where the backdrop gives way to its own average colour, in its pixels: fully above [from], not at all below [to],
+ * at [alpha]. The full cover fades over the same band, so its glow does not show through the cover.
+ */
+internal class BackdropCalm(val from: Float, val to: Float, val alpha: Float)
 
 private val BACKDROP_PLACEHOLDER = Color(0xFF424242)
 private const val BACKDROP_FRAME_MS = 42L  // about 24 fps
@@ -100,6 +133,23 @@ internal fun backdropBufferSize(widthPx: Int, heightPx: Int, densityDpi: Int): I
     val scale = if (densityDpi >= 420) 24f else 16f
     return IntSize(max(1, (widthPx * 1.3f / scale).roundToInt()), max(1, (heightPx * 1.3f / scale).roundToInt()))
 }
+
+/** How long the layers drift after the sheet opens or the cover changes, before they come to rest. */
+internal const val BACKDROP_DRIFT_MS = 6_000L
+
+/**
+ * How far along their turns the layers are [elapsedMs] into a drift, in the old always-turning clock's milliseconds.
+ * Eased out (cubic), starting at three times the old turning speed and slowing to a stop at [BACKDROP_DRIFT_MS], by
+ * which point the fastest layer has turned about 31 degrees and the slowest about 18.
+ */
+internal fun backdropDriftPhase(elapsedMs: Long): Long {
+    val t = (elapsedMs.toDouble() / BACKDROP_DRIFT_MS).coerceIn(0.0, 1.0)
+    val eased = 1 - (1 - t) * (1 - t) * (1 - t)
+    return (BACKDROP_DRIFT_MS * eased).roundToLong()
+}
+
+/** The drift is over: no more frames are needed. */
+internal fun backdropSettled(elapsedMs: Long) = elapsedMs >= BACKDROP_DRIFT_MS
 
 /** One full turn takes [periodMs]; a negative [direction] turns anticlockwise. */
 internal fun backdropAngle(elapsedMs: Long, periodMs: Long, direction: Int) = direction * 360f * ((elapsedMs % periodMs).toFloat() / periodMs)
@@ -174,6 +224,8 @@ private class BackdropRenderer(cover: Bitmap, private val size: IntSize, lightLo
     private val lift = if (lightLook) 0.10f else 0.05f
     private val scrim: Float
     val image: ImageBitmap = target.asImageBitmap()
+    /** The first frame's average colour: the backdrop with its glow smoothed away. */
+    val average: Color
 
     init {
         // Saturate once per cover (x2.5), at 64 px: the blur removes all detail anyway.
@@ -183,6 +235,10 @@ private class BackdropRenderer(cover: Bitmap, private val size: IntSize, lightLo
         val sample = IntArray(64 * 64).also { source.getPixels(it, 0, 64, 0, 0, 64, 64); boxBlur(it, 64, 64, 6) }
         scrim = backdropScrim(sample.maxBy(::relativeLuminance), base = if (lightLook) 0.30f else 0.50f, lift = lift)
         render(0)
+        var r = 0L; var g = 0L; var b = 0L
+        for (p in pixels) { r += p shr 16 and 255; g += p shr 8 and 255; b += p and 255 }
+        val n = pixels.size
+        average = Color((r / n).toInt(), (g / n).toInt(), (b / n).toInt())
     }
 
     fun render(elapsedMs: Long) {
@@ -207,4 +263,20 @@ private class BackdropRenderer(cover: Bitmap, private val size: IntSize, lightLo
     }
 
     fun snapshot(): ImageBitmap = target.copy(Bitmap.Config.ARGB_8888, false).asImageBitmap()
+
+    /** The small frame itself, for drawing it larger elsewhere. */
+    val frame: Bitmap get() = target
+}
+
+/**
+ * The backdrop at rest (the end of its drift), as a [width] × [height] picture: the glow behind a share card. It is drawn
+ * from the same small blurred buffer as on screen, at the finer size, then stretched smoothly.
+ */
+internal fun backdropPicture(cover: Bitmap, width: Int, height: Int): Bitmap {
+    val renderer = BackdropRenderer(cover, backdropBufferSize(width, height, densityDpi = 320), lightLook = false)
+    renderer.render(backdropDriftPhase(BACKDROP_DRIFT_MS))
+    val picture = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+    AndroidCanvas(picture).drawBitmap(renderer.frame, null, android.graphics.Rect(0, 0, width, height),
+        Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG))
+    return picture
 }

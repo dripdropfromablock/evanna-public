@@ -71,6 +71,25 @@ class LyricsTest {
         assertNull(bestLyrics(emptyList()))
     }
 
+    @Test fun manualLyricsFollowTheSelectedSourceAndResumeItWhenItReturns() {
+        val embedded = parseLyrics("[00:01.00]Embedded first\n[00:05.00]Embedded second")!!
+        val local = parseLyrics("[00:01.00]Local")!!
+        val fetched = parseLyrics("[00:01.00]Fetched first\n[00:03.00]Fetched second\n[00:08.00]Fetched third")!!
+        val candidates = LyricsVersions(embedded, local, fetched)
+        assertEquals(embedded, candidates.resolve(LyricsSource.AUTOMATIC).lyrics)
+        assertEquals(local, candidates.resolve(LyricsSource.LOCAL).lyrics)
+        val selected = candidates.resolve(LyricsSource.FETCHED)
+        assertEquals(fetched, selected.lyrics)
+        assertEquals("Fetched second", selected.lyrics?.lines?.get(selected.lyrics.lineAt(3000))?.text)
+
+        val missing = candidates.copy(local = null).resolve(LyricsSource.LOCAL)
+        assertEquals(LyricsSource.LOCAL, missing.preference)
+        assertEquals(LyricsSource.EMBEDDED, missing.activeSource)
+        assertEquals(embedded, missing.lyrics)
+        assertEquals(local, candidates.resolve(missing.preference).lyrics)
+        assertEquals(fetched, LyricsVersions(fetched = fetched).resolve(LyricsSource.AUTOMATIC).lyrics)
+    }
+
     @Test fun stampsPerLineAreBounded() {
         val lyrics = checkNotNull(parseLyrics("[00:01.00]".repeat(1000) + "Hello"))
         assertEquals(64, lyrics.lines.size)

@@ -34,12 +34,14 @@ internal object LongSeekProbe {
                             check(linear == flac) { "$name samples differ from the FLAC source" }
                         }
                         for (us in listOf(8_000_001L, 4_000_017L, 10_000_000L, 0L)) {
+                            instrumentation.sendStatus(1, android.os.Bundle().apply { putString("progress", "$name seek to $us us") })
                             decoder.seekTo(us)
                             val first = (us * decoder.info.sampleRate + 999999) / 1000000
                             check(decoder.stats().positionFrames == first) { "$name seek position" }
                             var cursor = first.toInt()
-                            repeat(4) {
-                                val count = decoder.readPcm(pcm, 4096)
+                            val end = if (name == "seek.ape") linear.size / decoder.info.channels else cursor + 4 * 4096
+                            while (cursor < end) {
+                                val count = decoder.readPcm(pcm, minOf(4096, end - cursor))
                                 check(count > 0)
                                 repeat(count * decoder.info.channels) { n ->
                                     check(pcm.getInt(n * 4) == linear[cursor * decoder.info.channels + n]) {
@@ -48,6 +50,7 @@ internal object LongSeekProbe {
                                 }
                                 cursor += count
                             }
+                            if (name == "seek.ape") check(decoder.readPcm(pcm, 1) == 0)
                         }
                     } }
                 } finally { encoded.delete() }

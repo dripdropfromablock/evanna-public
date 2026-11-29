@@ -74,6 +74,31 @@ internal object ArtworkProbe {
         } finally { directory.listFiles()?.forEach { it.delete() }; directory.delete() }
     }
 
+    fun backgroundTrim(instrumentation: Instrumentation): String {
+        val context = instrumentation.targetContext
+        check(context.packageName.endsWith(".sourcesqa"))
+        val artwork = LocalLibrary.artwork(context)
+        @Suppress("UNCHECKED_CAST")
+        val cache = artwork.javaClass.getDeclaredField("memory").apply { isAccessible = true }
+            .get(artwork) as android.util.LruCache<String, Bitmap>
+        val activity = instrumentation.startActivitySync(android.content.Intent(context, com.evanna.player.MainActivity::class.java)
+            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+        val keys = List(4) { "background-trim-fixture-$it" }
+        try {
+            keys.forEach { key -> cache.put(key, Bitmap.createBitmap(1024, 1024, Bitmap.Config.ARGB_8888)) }
+            val limit = 8 * 1024 * 1024
+            val before = cache.size()
+            check(before > limit) { "The fixture did not fill the process artwork cache: $before" }
+            instrumentation.runOnMainSync { activity.onTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) }
+            val after = cache.size()
+            check(after <= limit) { "The background cache still held $after bytes" }
+            return "MainActivity UI-hidden callback reduced cached bitmap allocation from $before to $after bytes."
+        } finally {
+            keys.forEach { cache.remove(it)?.recycle() }
+            instrumentation.runOnMainSync { activity.finish() }
+        }
+    }
+
     fun library(instrumentation: Instrumentation): String = runBlocking {
         val context = instrumentation.targetContext
         val root = LocalLibrary.database(context).roots().singleOrNull { it.name == "Evanna-library-check" }

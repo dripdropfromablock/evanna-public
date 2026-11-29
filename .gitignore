@@ -20,3 +20,7 @@ signing.properties
 *.p12
 *.pfx
 *.log
+
+# Native engine build output.
+/native/soulseek/target/
+/third_party/soulseek-rs/target/

@@ -15,14 +15,11 @@ import org.junit.Test
 class UsbPlaybackControllerTest {
     private val fixture = PcmFixture(44100, 24, 2)
     private fun processingProfile() = com.evanna.player.user.DacProfile(com.evanna.player.usb.dacIdentity(1, 2, "DAC"),
-        levelingMode = com.evanna.player.loudness.LevelingMode.TRACK, eqEnabled = true,
-        equalizer = com.evanna.player.equalizer.EqualizerPreset(1, "Fixture", com.evanna.player.equalizer.EqualizerConfig(), 1),
+        levelingMode = com.evanna.player.loudness.LevelingMode.TRACK,
         crossfeed = com.evanna.player.equalizer.Crossfeed.LIGHT)
     private fun assertProcessing(profile: com.evanna.player.user.DacProfile, state: UsbPlaybackSnapshot) {
         assertEquals(profile.identity.key, state.dacProfileKey)
         assertEquals(profile.levelingMode, state.levelingMode)
-        assertEquals(profile.eqEnabled, state.eqEnabled)
-        assertEquals(profile.equalizer, state.equalizer)
         assertEquals(profile.crossfeed, state.crossfeed)
     }
 
@@ -68,10 +65,6 @@ class UsbPlaybackControllerTest {
         val releaseWrite = CountDownLatch(1)
         var pcm: ByteArray? = null
         override fun plan(source: PcmFormat): PlaybackPlan? { calls += "plan"; return proposed }
-        override fun setEqualizer(bands: List<EqBand>, preampDb: Float) {
-            check(bands.isEmpty() && preampDb == 0f)
-            calls += "clear-processing"
-        }
         override fun prepareVolume(): Boolean { calls += "volume"; return volumePrepared }
         override fun start(source: PcmFormat): StreamInfo {
             calls += "start"
@@ -126,7 +119,7 @@ class UsbPlaybackControllerTest {
             assertTrue(controller.open(7))
             assertTrue(controller.start(fixture))
             assertTrue(output.wrote.await(5, TimeUnit.SECONDS))
-            assertEquals(listOf("clear-processing", "plan", "volume", "start", "readiness"), output.calls.take(5))
+            assertEquals(listOf("plan", "volume", "start", "readiness"), output.calls.take(4))
             assertArrayEquals(byteArrayOf(0, 0, 0, -128, 0, -1, -1, 127, 0, 1, 0, 0, 0, -1, -1, -1), output.pcm!!.take(16).toByteArray())
         } finally { controller.close() }
     }
@@ -416,7 +409,7 @@ class UsbPlaybackControllerTest {
 
     @Test fun cancelledStartResultStopsTheWriterBeforeCancellationReturns() = runBlocking {
         for (quiescent in listOf(true, false)) {
-            val output = Output().apply { this.quiescent = quiescent }
+            val output = Output().apply { this.quiescent = quiescent;releaseStart=CountDownLatch(1) }
             val controller = UsbPlaybackController { output }
             val caller = QueuedCaller()
             var returnedNormally = false
@@ -424,6 +417,7 @@ class UsbPlaybackControllerTest {
                 controller.open(7)
                 val start = launch(caller) { controller.start(fixture); returnedNormally = true }
                 caller.next().run()
+                output.releaseStart!!.countDown()
                 val delivery = caller.next()
                 assertTrue(output.wrote.await(5, TimeUnit.SECONDS))
                 assertEquals(UsbPlaybackState.PLAYING, controller.snapshot.value.state)
@@ -437,12 +431,12 @@ class UsbPlaybackControllerTest {
                 assertEquals(if (quiescent) UsbPlaybackState.PAUSED else UsbPlaybackState.ERROR,
                     controller.snapshot.value.state)
                 if (!quiescent) assertEquals(UsbPlaybackFailure.STOP_FAILED, controller.snapshot.value.failure)
-            } finally { output.quiescent = true; controller.close() }
+            } finally { output.releaseStart!!.countDown();output.quiescent = true; controller.close() }
         }
     }
 
     @Test fun lateCancelledStartResultDoesNotStopAReplacementSession() = runBlocking {
-        val old = Output()
+        val old = Output().apply {releaseStart=CountDownLatch(1)}
         val next = Output()
         val controller = UsbPlaybackController { id -> if (id == 7) old else next }
         val caller = QueuedCaller()
@@ -450,6 +444,7 @@ class UsbPlaybackControllerTest {
             controller.open(7)
             val start = launch(caller) { controller.start(fixture) }
             caller.next().run()
+            old.releaseStart!!.countDown()
             val delivery = caller.next()
             assertTrue(old.wrote.await(5, TimeUnit.SECONDS))
             controller.open(8)
@@ -462,18 +457,20 @@ class UsbPlaybackControllerTest {
             assertEquals(UsbPlaybackState.PLAYING, controller.snapshot.value.state)
             assertFalse(next.calls.contains("stop"))
             assertFalse(next.calls.contains("close"))
-        } finally { controller.close() }
+        } finally { old.releaseStart!!.countDown();controller.close() }
     }
 
     @Test fun cancelledOpenResultReleasesItsAcquiredOutput() = runBlocking {
         val output = Output()
         val profile = processingProfile()
-        val controller = UsbPlaybackController { output }
+        val releaseOpen=CountDownLatch(1)
+        val controller = UsbPlaybackController { check(releaseOpen.await(5,TimeUnit.SECONDS));output }
         val caller = QueuedCaller()
         var returnedNormally = false
         try {
             val open = launch(caller) { controller.open(7, profile); returnedNormally = true }
             caller.next().run()
+            releaseOpen.countDown()
             val delivery = caller.next()
             assertEquals(UsbPlaybackState.OPEN, controller.snapshot.value.state)
             open.cancel()
@@ -483,6 +480,6 @@ class UsbPlaybackControllerTest {
             assertEquals(UsbPlaybackState.CLOSED, controller.snapshot.value.state)
             assertEquals(listOf("close"), output.calls.toList())
             assertProcessing(profile, controller.snapshot.value)
-        } finally { controller.close() }
+        } finally { releaseOpen.countDown();controller.close() }
     }
 }

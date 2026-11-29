@@ -35,9 +35,9 @@ cd "$source_dir"
     --disable-gpl --disable-nonfree --disable-version3 --disable-programs --disable-doc \
     --disable-avdevice --disable-avfilter --disable-swscale --enable-swresample \
     --disable-asm --disable-debug \
-    --enable-decoder=pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be,pcm_f64le,pcm_f64be,flac,alac,mp3float,aac,vorbis,opus,wavpack,ape,tta,dsd_lsbf,dsd_msbf,dsd_lsbf_planar,dsd_msbf_planar \
+    --enable-decoder=pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be,pcm_f64le,pcm_f64be,flac,alac,mp3float,aac,eac3,vorbis,opus,wavpack,ape,tta,dsd_lsbf,dsd_msbf,dsd_lsbf_planar,dsd_msbf_planar \
     --enable-demuxer=wav,aiff,flac,mov,mp3,aac,ogg,wv,ape,tta,dsf,iff --enable-parser=flac,mpegaudio,aac,vorbis,opus
-for required in AAC ALAC FLAC MP3FLOAT VORBIS OPUS PCM_F32LE PCM_F64LE WAVPACK APE TTA DSD_LSBF DSD_MSBF DSD_LSBF_PLANAR DSD_MSBF_PLANAR; do
+for required in AAC ALAC EAC3 FLAC MP3FLOAT VORBIS OPUS PCM_F32LE PCM_F64LE WAVPACK APE TTA DSD_LSBF DSD_MSBF DSD_LSBF_PLANAR DSD_MSBF_PLANAR; do
     grep -q "^#define CONFIG_${required}_DECODER 1$" config_components.h || { echo "Missing required decoder: $required" >&2; exit 1; }
 done
 "$ndk/prebuilt/windows-x86_64/bin/make.exe" -j"${JOBS:-4}"

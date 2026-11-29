@@ -18,6 +18,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.evanna.player.ScreenHeader
+import com.evanna.player.counted
 import com.evanna.player.library.*
 import kotlinx.coroutines.*
 
@@ -54,9 +55,9 @@ internal fun PlaylistsScreen(onBack:()->Unit,onPlay:(Long,Long,Boolean,Int,(Bool
             finally {busy=false}
         }
     }
-    fun save(before:Playlist?,title:String,entries:List<PlaylistEntry>)=operate {
+    fun save(before:Playlist?,title:String,entries:List<PlaylistEntry>,feedback:String?="Playlist saved.")=operate {
         check(withContext(Dispatchers.IO){database.savePlaylist(before?.id,title,entries,before?.revision)}!=null)
-        revision++;message="Playlist saved."
+        revision++;message=feedback
         if(adding)onAdded()
     }
     LaunchedEffect(addIds,addFilter) {
@@ -75,8 +76,8 @@ internal fun PlaylistsScreen(onBack:()->Unit,onPlay:(Long,Long,Boolean,Int,(Bool
         try {
             val result=withContext(Dispatchers.IO) {
                 val list=database.playlists();val detail=selectedId?.let {database.playlist(it)}
-                val available=detail?.items?.mapNotNull {it.trackId}?.distinct()?.filter {id ->
-                    playlistFile(context,id)?.let {it.available && hasTreeReadGrant(context,android.net.Uri.parse(it.root))}==true
+                val available=detail?.items?.mapNotNull {it.personalId}?.distinct()?.filter {id ->
+                    personalSourceInfo(context,id)?.available==true
                 }?.toSet().orEmpty()
                 Triple(list,detail,available)
             }
@@ -109,12 +110,12 @@ internal fun PlaylistsScreen(onBack:()->Unit,onPlay:(Long,Long,Boolean,Int,(Bool
         }){Text("Save")}},dismissButton={TextButton(onClick={dialog=""},enabled=!busy){Text("Cancel")}})
     delete?.let {list ->AlertDialog(onDismissRequest={delete=null},title={Text("Delete playlist?")},
         text={Text("Only this saved list is removed. Your music files stay on the device.")},
-        confirmButton={TextButton(onClick={delete=null;operate {check(withContext(Dispatchers.IO){database.deletePlaylist(list.id,list.revision)});selectedId=null;revision++}}){Text("Delete playlist")}},
-        dismissButton={TextButton(onClick={delete=null}){Text("Cancel")}})}
+        confirmButton={TextButton(onClick={delete=null;operate {check(withContext(Dispatchers.IO){database.deletePlaylist(list.id,list.revision)});selectedId=null;message=null;revision++}}){Text("Delete playlist")}},
+        dismissButton={TextButton(onClick={delete=null}){Text("Cancel")}},destructive=true)}
     LazyColumn(Modifier.fillMaxSize(),contentPadding=PaddingValues(bottom=24.dp),verticalArrangement=Arrangement.spacedBy(8.dp)) {
         item {ScreenHeader(if(adding)"Add to playlist" else selected?.takeIf {it.id==selectedId}?.name ?: "Playlists") {if(selectedId!=null)selectedId=null else onBack()}}
         message?.let {item {Text(it,style=EvannaDesign.typography.bodyMedium)}}
-        if(!loaded || busy)item {LinearProgressIndicator(Modifier.fillMaxWidth())}
+        if(!loaded || busy)item {ActivityIndicator(Modifier.fillMaxWidth())}
         item {TextButton(onClick={revision++},enabled=!busy,modifier=Modifier.heightIn(min=48.dp)){Text("Reload playlists")}}
         if(selectedId==null) {
             item {Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
@@ -129,7 +130,7 @@ internal fun PlaylistsScreen(onBack:()->Unit,onPlay:(Long,Long,Boolean,Int,(Bool
                     onAdded()
                 }else selectedId=list.id
             },enabled=!busy && (!adding || additions!=null),modifier=Modifier.fillMaxWidth().heightIn(min=56.dp)) {
-                Column(Modifier.fillMaxWidth()){Text(list.name,style=EvannaDesign.typography.titleMedium);Text("${list.count} songs${if(adding)" · Add here" else ""}")}
+                Column(Modifier.fillMaxWidth()){Text(list.name,style=EvannaDesign.typography.titleMedium);Text("${counted(list.count,"songs")}${if(adding)" · Add here" else ""}")}
             }}
         }else selected?.takeIf {it.id==selectedId && loaded}?.let {list ->
             item {Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
@@ -140,14 +141,14 @@ internal fun PlaylistsScreen(onBack:()->Unit,onPlay:(Long,Long,Boolean,Int,(Bool
             item {TextButton(onClick={exportId=list.id;exportRevision=list.revision;exporter.launch("Evanna-playlist.m3u8")},enabled=!busy,modifier=Modifier.heightIn(min=48.dp)){Text("Export M3U8")}}
             item {TextButton(onClick={operate {
                 val linked=withContext(Dispatchers.IO){list.items.map {entry ->
-                    if(entry.trackId!=null && entry.trackId in availability)entry else matchPlaylistEntry(entry,playlistMatches(context,entry).map {it.entry}.distinctBy {it.trackId}) ?: entry
+                    if(entry.sourceRef!=null || entry.trackId!=null && entry.trackId in availability)entry else matchPlaylistEntry(entry,playlistMatches(context,entry).map {it.entry}.distinctBy {it.trackId}) ?: entry
                 }}
                 check(withContext(Dispatchers.IO){database.savePlaylist(list.id,list.name,linked,list.revision)}!=null)
                 revision++;message="Missing-song search finished; ambiguous or inaccessible songs were kept."
             }},enabled=!busy,modifier=Modifier.heightIn(min=48.dp)){Text("Find missing songs")}}
             item {TextButton(onClick={delete=list},enabled=!busy,modifier=Modifier.heightIn(min=48.dp)){Text("Delete playlist")}}
             itemsIndexed(list.items,key={index,_->index}) {index,entry ->Column {
-                val available=entry.trackId in availability
+                val available=entry.personalId in availability
                 Text(entry.title,style=EvannaDesign.typography.titleMedium,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp)
                     .then(if(available && !busy)Modifier.clickable {onPlay(list.id,list.revision,false,index){if(!it)message="Song could not start; reload the list and check output and conversion permission."}}else Modifier))
                 Text(entry.artist ?: "Unknown artist",style=EvannaDesign.typography.bodyMedium)
@@ -155,7 +156,7 @@ internal fun PlaylistsScreen(onBack:()->Unit,onPlay:(Long,Long,Boolean,Int,(Bool
                 Row {
                     TextButton(enabled=!busy && index>0,onClick={val moved=list.items.toMutableList();moved.add(index-1,moved.removeAt(index));save(list,list.name,moved)},modifier=Modifier.heightIn(min=48.dp).semantics {contentDescription="Move ${entry.title} up in playlist"}){Text("Up")}
                     TextButton(enabled=!busy && index<list.items.lastIndex,onClick={val moved=list.items.toMutableList();moved.add(index+1,moved.removeAt(index));save(list,list.name,moved)},modifier=Modifier.heightIn(min=48.dp).semantics {contentDescription="Move ${entry.title} down in playlist"}){Text("Down")}
-                    TextButton(enabled=!busy,onClick={save(list,list.name,list.items.filterIndexed {position,_->position!=index})},modifier=Modifier.heightIn(min=48.dp).semantics {contentDescription="Remove ${entry.title} from playlist"}){Text("Remove")}
+                    TextButton(enabled=!busy,onClick={save(list,list.name,list.items.filterIndexed {position,_->position!=index},feedback=null)},modifier=Modifier.heightIn(min=48.dp).semantics {contentDescription="Remove ${entry.title} from playlist"}){Text("Remove")}
                 }
             }}
         }

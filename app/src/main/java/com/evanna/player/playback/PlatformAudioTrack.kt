@@ -29,6 +29,7 @@ internal fun openAndroidAudioOutput(context: Context, bitPerfect: Boolean = fals
 private class PlatformAudioTrack(private val manager: AudioManager, source: PcmFormat, pinned: Int?, override val bitPerfect: Boolean) : AndroidTrackSink {
     private val track: AudioTrack
     private var mixerDevice: android.media.AudioDeviceInfo? = null
+    override val preferredMixerDeviceId get() = mixerDevice?.id
     override val encodingBits = if (bitPerfect) source.significantBits else 0
     private val bytes = ByteArray(if (bitPerfect) 4096 * 2 * 4 else 0)
     @Volatile private var playing = false
@@ -54,8 +55,8 @@ private class PlatformAudioTrack(private val manager: AudioManager, source: PcmF
     }
 
     init {
-        if (pinned != null) check(manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { it.id == pinned }) {
-            "Select Android output again after a device change"
+        if (pinned != null && manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).none { it.id == pinned }) {
+            throw AndroidOutputRouteChanged()
         }
         val mask = if (source.channels == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
         var attributes = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build()
@@ -74,16 +75,19 @@ private class PlatformAudioTrack(private val manager: AudioManager, source: PcmF
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .setBufferSizeInBytes(audioBufferSize(minimum, source.sampleRate, source.channels, if (bitPerfect) encodingBits / 8 else 4))
                 .build()
-        } catch (failure: Exception) { clearMixer(); throw failure }
+        } catch (failure: Exception) { clearMixerPreference(); throw failure }
         try {
             check(track.state == AudioTrack.STATE_INITIALIZED && track.sampleRate == source.sampleRate && track.channelCount == source.channels)
             mixerDevice?.let { check(track.setPreferredDevice(it)) }
             // Observe/guard Android's chosen device; changing preference can invalidate buffered tracks.
             track.addOnRoutingChangedListener(routing, Handler(Looper.getMainLooper()))
-        } catch (failure: Exception) { track.release(); clearMixer(); throw failure }
+        } catch (failure: Exception) {
+            try { track.release() } finally { clearMixerPreference() }
+            throw failure
+        }
     }
 
-    private fun clearMixer() {
+    override fun clearMixerPreference() {
         if (Build.VERSION.SDK_INT >= 34) mixerDevice?.let { AndroidMixer.clear(manager, it) }
         mixerDevice = null
     }
@@ -105,8 +109,10 @@ private class PlatformAudioTrack(private val manager: AudioManager, source: PcmF
         primed = offset / (channels * width)
         track.play(); playing = true
         while (track.routedDevice == null && SystemClock.elapsedRealtime() < deadline) SystemClock.sleep(5)
-        val routed = checkNotNull(track.routedDevice) { "Android output device unavailable" }
+        val routed = track.routedDevice
+            ?: if (bitPerfect) throw AndroidOutputRouteChanged() else error("Android output device unavailable")
         selectedDevice = routed.id; selectedType = routed.type
+        if (bitPerfect && !ready()) throw AndroidOutputRouteChanged()
         check(ready())
     }
 
@@ -126,7 +132,6 @@ private class PlatformAudioTrack(private val manager: AudioManager, source: PcmF
     override fun release() {
         playing = false
         track.removeOnRoutingChangedListener(routing)
-        track.release()
-        clearMixer()
+        try { track.release() } finally { clearMixerPreference() }
     }
 }

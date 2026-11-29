@@ -3,6 +3,7 @@ package com.evanna.player.playback
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import com.evanna.player.diagnostics.DiagnosticEvent
+import com.evanna.player.library.LibrarySong
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -26,7 +27,7 @@ internal class UsbSessionOwner(val controller: UsbPlaybackController, private va
     private val record: (DiagnosticEvent) -> Unit = {},
     private val persistence: QueuePersistence? = null,
     private val restoreSource: (SavedQueueEntry) -> QueueSource = { saved ->
-        QueueSource(saved.libraryId,saved.title,saved.artist,saved.album,saved.durationUs,saved.fileUri,saved.musicTags) { error("SOURCE_RESELECTION_REQUIRED") }
+        QueueSource(saved.libraryId,saved.title,saved.artist,saved.album,saved.durationUs,saved.fileUri,saved.musicTags,saved.sourceRef) { error("SOURCE_RESELECTION_REQUIRED") }
     },
     private val releaseSavedSource: (String) -> Unit = {},
     private val shuffleOrder: (List<String>) -> List<String> = {it.shuffled()},
@@ -36,7 +37,10 @@ internal class UsbSessionOwner(val controller: UsbPlaybackController, private va
     val snapshot = controller.snapshot
     private val commands = Mutex()
     private val librarySelection = java.util.concurrent.atomic.AtomicLong()
-    fun nextLibrarySelection(): Long = librarySelection.incrementAndGet()
+    @Volatile private var preparingSource:com.evanna.player.network.CancelScope?=null
+    private val mutableSourcePreparing=MutableStateFlow(false)
+    val sourcePreparing=mutableSourcePreparing.asStateFlow()
+    fun nextLibrarySelection(): Long {controller.cancelPendingSource();preparingSource?.cancel();return librarySelection.incrementAndGet()}
     private val entries = mutableListOf<OwnedQueueEntry>()
     private val mutableQueue = MutableStateFlow(PlaybackQueue())
     val queue = mutableQueue.asStateFlow()
@@ -63,10 +67,28 @@ internal class UsbSessionOwner(val controller: UsbPlaybackController, private va
     var sourceSelectionFailed = false
         private set
     private var fileMode = false
+    @Volatile private var rendererSelected = false
+
+    suspend fun enterRendererRoute(): Boolean = command(interruptSelection = true) {
+        if (rendererSelected) return@command true
+        if (!pauseLocked() || !controller.close()) return@command false
+        rendererSelected = true
+        mutableSleepTimer.value = SleepTimerState()
+        publishQueue()
+        true
+    }
+
+    suspend fun leaveRendererRoute() = command(save = false) { rendererSelected = false }
+
+    suspend fun saveRendererPosition(id: String, positionMs: Long) = command {
+        if (rendererSelected && queue.value.current?.id == id && positionMs in 0..Long.MAX_VALUE / 1000)
+            pendingPositionUs = positionMs * 1000
+    }
 
     suspend fun initialize() = command(save=false) { }
     suspend fun checkpoint() = command { }
     suspend fun setSleepTimer(mode:SleepMode,minutes:Int=0):Boolean=command(save=false) {
+        if (rendererSelected) return@command false
         if(mode==SleepMode.MINUTES && minutes !in 1..180 || mode!=SleepMode.MINUTES && minutes!=0)return@command false
         if(mode==SleepMode.OFF) {mutableSleepTimer.value=SleepTimerState();publishQueue();return@command true}
         if(mode==SleepMode.MINUTES) {
@@ -96,9 +118,35 @@ internal class UsbSessionOwner(val controller: UsbPlaybackController, private va
         }
     }
     suspend fun queueSource(id: String): QueueSource? = command(save=false) { entries.firstOrNull { it.item.id == id }?.source }
+    suspend fun refreshLibraryMetadata(ids: Set<String>, resolve: (String) -> LibrarySong?) = command {
+        val selectedIds = entries.mapNotNull { it.source.libraryId }.filter { it in ids }.toSet()
+        if (selectedIds.isEmpty()) return@command
+        val updated = withContext(Dispatchers.IO) {
+            selectedIds.mapNotNull { id -> resolve(id)?.takeIf { it.id == id }?.let { id to it } }.toMap()
+        }
+        val previousAlbum = entries.getOrNull(queueIndex)?.item?.let(::sleepAlbumKey)
+        var changed = false
+        for ((index, entry) in entries.withIndex()) {
+            val song = updated[entry.source.libraryId] ?: continue
+            val item = entry.item.copy(title = song.title, artist = song.artist, album = song.album, musicTags = song.musicTags)
+            if (item == entry.item) continue
+            val source = entry.source.copy(title = song.title, artist = song.artist, album = song.album, musicTags = song.musicTags)
+            entries[index] = OwnedQueueEntry(source, item, entry.track)
+            changed = true
+        }
+        if (changed) {
+            val timer = mutableSleepTimer.value
+            val current = entries.getOrNull(queueIndex)?.item
+            if (timer.albumKey != null && timer.albumKey == previousAlbum && current != null) {
+                mutableSleepTimer.value = timer.copy(targetId = current.id, albumKey = sleepAlbumKey(current))
+            }
+            publishQueue()
+        }
+    }
+
     suspend fun favoriteCurrent(id:String,save:(String)->Boolean):Boolean=command(save=false) {
         if(queue.value.current?.id!=id)return@command false
-        val key=entries.firstOrNull {it.item.id==id}?.source?.libraryId?.takeIf {com.evanna.player.user.validLibraryId(it)}
+        val key=entries.firstOrNull {it.item.id==id}?.source?.personalId?.takeIf {com.evanna.player.user.validPersonalId(it)}
             ?: return@command false
         withContext(NonCancellable+Dispatchers.IO){save(key)}
     }
@@ -114,7 +162,11 @@ internal class UsbSessionOwner(val controller: UsbPlaybackController, private va
                 try {
                     val saved=persistence?.load()
                     if(saved!=null) {
-                        val restored=saved.items.map { item -> OwnedQueueEntry(restoreSource(item),QueueItem(item.id,item.title,item.artist,item.album,item.durationUs,item.musicTags)) }
+                        val restored = saved.items.map { item ->
+                            val source = restoreSource(item)
+                            OwnedQueueEntry(source, QueueItem(item.id, item.title, item.artist, item.album, item.durationUs,
+                                item.musicTags, libraryId = source.libraryId))
+                        }
                         entries.addAll(restored)
                         queueIndex=saved.index;pendingPositionUs=saved.positionUs;fileMode=entries.isNotEmpty();lastSaved=saved
                         shuffleEnabled=saved.shuffleEnabled;repeat=saved.repeat;playOrder.addAll(saved.playOrder)
@@ -149,7 +201,7 @@ internal class UsbSessionOwner(val controller: UsbPlaybackController, private va
     }
     private fun continuation()=entries.getOrNull(queueIndex)?.let {
         GaplessPlayback(it.item.id,{continuousQueue.get()},{focus.held},entries.mapNotNull {entry ->
-            entry.source.libraryId?.takeIf {id->com.evanna.player.user.validLibraryId(id)}?.let {id->entry.item.id to id}
+            entry.source.personalId?.takeIf {id->com.evanna.player.user.validPersonalId(id)}?.let {id->entry.item.id to id}
         }.toMap())
     }
     private suspend fun pauseForEdit():Boolean? {
@@ -166,7 +218,7 @@ internal class UsbSessionOwner(val controller: UsbPlaybackController, private va
         try {
             val saved=SavedQueue(entries.map { entry ->
                 SavedQueueEntry(entry.item.id,entry.source.libraryId,entry.source.fileUri,entry.item.title,entry.item.artist,entry.item.album,
-                    entry.track?.format?.durationUs ?: entry.item.durationUs,entry.item.musicTags)
+                    entry.track?.format?.durationUs ?: entry.item.durationUs,entry.item.musicTags,entry.source.sourceRef)
             },queueIndex,if(entries.isEmpty() || snapshot.value.state==UsbPlaybackState.ENDED) 0 else positionOverride ?: positionUs,
                 shuffleEnabled,repeat,playOrder.toList())
             if(saved!=lastSaved) withContext(NonCancellable+Dispatchers.IO){store.save(saved)}
@@ -209,6 +261,7 @@ internal class UsbSessionOwner(val controller: UsbPlaybackController, private va
 
     suspend fun open(deviceId: Int, onlyIfUnselected: Boolean = false, profileLoader: suspend () -> DacProfile? = { null }): Boolean =
         command(interruptSelection = !onlyIfUnselected, save = !onlyIfUnselected) {
+        if (rendererSelected) return@command false
         if (onlyIfUnselected && snapshot.value.route != null) return@command false
         record(DiagnosticEvent.OPEN)
         focusDenied = false
@@ -225,6 +278,7 @@ internal class UsbSessionOwner(val controller: UsbPlaybackController, private va
 
     suspend fun openAndroid(bitPerfect: Boolean = false, onlyIfUnselected: Boolean = false): Boolean =
         command(interruptSelection = !onlyIfUnselected, save = !onlyIfUnselected) {
+        if (rendererSelected) return@command false
         if (onlyIfUnselected && snapshot.value.route != null) return@command false
         openAndroidLocked(bitPerfect)
     }
@@ -238,10 +292,6 @@ internal class UsbSessionOwner(val controller: UsbPlaybackController, private va
     suspend fun adjustUsbVolume(direction:Int,generation:Long):Boolean = volumeChange { controller.adjustUsbVolume(direction,generation) }
 
     suspend fun setUsbVolume(db:Float,generation:Long):Boolean = volumeChange { controller.setUsbVolume(db,generation) }
-    suspend fun setEqualizer(expectedKey:String?,expectedId:Long?,expectedRevision:Long?,config:com.evanna.player.equalizer.EqualizerConfig,
-        enabled:Boolean,persist:()->com.evanna.player.equalizer.EqualizerPreset?):Boolean=volumeChange {
-        controller.setEqualizer(expectedKey,expectedId,expectedRevision,config,enabled,persist)
-    }
     suspend fun setVolumeLimit(db:Float,expectedProfileKey:String?=null):Boolean = volumeChange {controller.setVolumeLimit(db,expectedProfileKey)}
     suspend fun setUsbKeyStep(db:Float,expectedProfileKey:String?=null):Boolean = command {controller.setUsbKeyStep(db,expectedProfileKey)}
     suspend fun setLevelingMode(mode:com.evanna.player.loudness.LevelingMode,expectedProfileKey:String?):Boolean=command(interruptSelection=true) {
@@ -307,6 +357,7 @@ internal class UsbSessionOwner(val controller: UsbPlaybackController, private va
     suspend fun play(allowConversion: Boolean = false): Boolean = command(interruptSelection=true) { playLocked(allowConversion) }
 
     private suspend fun playLocked(allowConversion: Boolean = false): Boolean {
+        if (rendererSelected) return false
         record(DiagnosticEvent.PLAY)
         if (selectedTrack == null && queueIndex in entries.indices) {
             if(!selectQueueLocked(queueIndex,false,pendingPositionUs)) return false
@@ -340,23 +391,59 @@ internal class UsbSessionOwner(val controller: UsbPlaybackController, private va
         }
     }
 
-    suspend fun enqueue(source: QueueSource): Boolean = command { enqueueLocked(source) }
+    suspend fun enqueue(source: QueueSource): Boolean = command { enqueueLocked(listOf(source)) }
+
+    suspend fun queueDownloadedTrack(tail: String?, resolve: () -> QueueSource): String? =
+        command(interruptSelection = tail == null) {
+            if (rendererSelected || (tail != null && (entries.lastOrNull()?.item?.id != tail || entries.size >= 1000)))
+                return@command null
+            val selection = librarySelection.get()
+            val source = withContext(Dispatchers.IO) { resolve() }
+            if (tail == null) {
+                if (selection != librarySelection.get() ||
+                    !replaceQueueLocked(listOf(source), 0, false, false, false)) return@command null
+                repeat = QueueRepeat.OFF
+                publishQueue()
+                return@command if (selection == librarySelection.get() && playLocked()) entries.single().item.id else null
+            }
+            val ended = snapshot.value
+            val waiting = queue.value.current?.id == tail && ended.state == UsbPlaybackState.ENDED &&
+                ended.trackId == selectedTrack?.id && !mutableSleepTimer.value.blocks(queue.value, tail)
+            // The gapless reader rechecks its prepared successor against the published queue.
+            addEntry(source)
+            publishQueue()
+            if (waiting && selectQueueLocked(entries.lastIndex, false)) playLocked()
+            entries.last().item.id
+        }
+
+    suspend fun enqueueSelection(next: Boolean, resolve: () -> List<QueueSource>?): Boolean = command {
+        val sources = withContext(Dispatchers.IO) { resolve() } ?: return@command false
+        enqueueLocked(sources, next)
+    }
 
     suspend fun libraryQueue(append: Boolean, next: Boolean = false, resolve: () -> QueueSource?): Boolean = command(interruptSelection=!append) {
         val source = withContext(Dispatchers.IO) { resolve() } ?: return@command false
-        if (append) enqueueLocked(source,next) else replaceQueueLocked(source)
+        if (append) enqueueLocked(listOf(source),next) else replaceQueueLocked(source)
     }
 
-    suspend fun libraryContext(request: Long = nextLibrarySelection(), resolve: () -> ContextQueue?): Boolean = command {
+    suspend fun playLocalFile(resolve: () -> QueueSource?): Boolean = command(interruptSelection = true) {
+        val source = withContext(Dispatchers.IO) { resolve() } ?: return@command false
+        replaceQueueLocked(source) && (rendererSelected || playLocked())
+    }
+
+    suspend fun libraryContext(request: Long = nextLibrarySelection(),
+        resolve: (Set<com.evanna.player.sources.SourceReference>) -> ContextQueue?): Boolean = command {
         if (request != librarySelection.get()) return@command false
-        val selection = withContext(Dispatchers.IO) { resolve() } ?: return@command false
+        val pinned = entries.mapNotNull { it.source.sourceRef }.toSet()
+        val selection = withContext(Dispatchers.IO) { resolve(pinned) } ?: return@command false
         currentCoroutineContext().ensureActive()
         if (request != librarySelection.get()) return@command false
         replaceQueueLocked(selection.sources,selection.startIndex,selection.shuffle,true,true) { request == librarySelection.get() }
     }
 
-    private suspend fun enqueueLocked(source: QueueSource, next: Boolean = false): Boolean {
-        if (entries.size >= 1000 || source.title.length !in 1..512) return false
+    private suspend fun enqueueLocked(sources: List<QueueSource>, next: Boolean = false): Boolean {
+        val currentSize = if (entries.isEmpty() && selectedTrack != null) 1 else entries.size
+        if (sources.size !in 1..(1000 - currentSize) || sources.any { it.title.length !in 1..512 }) return false
         val playing=snapshot.value
         val resume=pauseForEdit() ?: return false
         if (snapshot.value.state == UsbPlaybackState.ENDED) focus.abandon()
@@ -365,13 +452,10 @@ internal class UsbSessionOwner(val controller: UsbPlaybackController, private va
             addEntry(QueueSource(null, "Local audio file", null, null, track.format.durationUs) { error("Source ownership lost") }, track)
             queueIndex = 0
         }
-        addEntry(source)
-        if (next && queueIndex >= 0) {
-            val inserted = entries.removeAt(entries.lastIndex)
-            entries.add(queueIndex+1,inserted)
-            playOrder.remove(inserted.item.id)
-            playOrder.add(playOrder.indexOf(entries[queueIndex].item.id)+1,inserted.item.id)
-        }
+        val afterCurrent = next && queueIndex >= 0
+        val at = if (afterCurrent) queueIndex + 1 else entries.size
+        val playAt = if (afterCurrent) playOrder.indexOf(entries[queueIndex].item.id) + 1 else playOrder.size
+        sources.forEachIndexed { offset, source -> addEntry(source, at = at + offset, playAt = playAt + offset) }
         return if (queueIndex < 0) { queueIndex = 0; publishQueue(); selectQueueLocked(0, false) }
         else { publishQueue();if(resume)playLocked(playing.conversionAllowed && playing.queueId==queue.value.current?.id) else true }
     }
@@ -428,6 +512,7 @@ internal class UsbSessionOwner(val controller: UsbPlaybackController, private va
         moveQueueLocked(entries.indexOfFirst { it.item.id == id }, target)
     }
 
+    /** Moves a song still to come into [neighborId]'s place in play order; the songs between shift one place. */
     suspend fun moveQueue(id: String, neighborId: String): Boolean = command(interruptSelection=true) {
         moveQueueLocked(playOrder.indexOf(id), playOrder.indexOf(neighborId), upcomingOnly = true)
     }
@@ -438,7 +523,7 @@ internal class UsbSessionOwner(val controller: UsbPlaybackController, private va
             if (!upcomingOnly) return true
             val current = if (moveInShuffleOrder) entries.getOrNull(queueIndex)?.item?.id?.let(playOrder::indexOf) ?: -1
                 else queueIndex
-            return current >= 0 && from > current && target > current && kotlin.math.abs(from - target) == 1
+            return current >= 0 && from > current && target > current
         }
         if (from !in entries.indices || target !in entries.indices || !canMove()) return false
         val playing=snapshot.value
@@ -513,11 +598,12 @@ internal class UsbSessionOwner(val controller: UsbPlaybackController, private va
         false
     }
 
-    private fun addEntry(source: QueueSource, track: PcmTrack? = null) {
+    private fun addEntry(source: QueueSource, track: PcmTrack? = null, at: Int = entries.size, playAt: Int = playOrder.size) {
         restoreBlocked=false
-        val item=QueueItem("evanna:local:queue:${UUID.randomUUID()}", source.title, source.artist, source.album, source.durationUs,source.musicTags)
-        entries += OwnedQueueEntry(source,item,track)
-        playOrder+=item.id
+        val item=QueueItem("evanna:local:queue:${UUID.randomUUID()}", source.title, source.artist, source.album, source.durationUs,
+            source.musicTags, libraryId = source.libraryId)
+        entries.add(at, OwnedQueueEntry(source,item,track))
+        playOrder.add(playAt, item.id)
     }
     private fun publishQueue() {
         val state=PlaybackQueue(entries.map { it.item },queueIndex,saveFailed,restoreBlocked,shuffleEnabled,repeat,playOrder.toList(),historySaveFailed)
@@ -525,8 +611,9 @@ internal class UsbSessionOwner(val controller: UsbPlaybackController, private va
         if(timer.mode in listOf(SleepMode.SONG,SleepMode.ALBUM) &&
             (if(timer.mode==SleepMode.SONG || timer.albumKey==null)(state.current?.id ?: selectedTrack?.id)!=timer.targetId else state.current?.let(::sleepAlbumKey)!=timer.albumKey))
             mutableSleepTimer.value=SleepTimerState()
-        continuousQueue.set(GaplessQueue(state,entries.associate{it.item.id to it.source.create},
-            state.items.filter {mutableSleepTimer.value.blocks(state,it.id)}.map {it.id}.toSet()))
+        continuousQueue.set(GaplessQueue(state,entries.filter {it.source.sourceRef==null}.associate{it.item.id to it.source.create},
+            state.items.filter {mutableSleepTimer.value.blocks(state,it.id)}.map {it.id}.toSet(),
+            entries.mapNotNull { entry -> entry.source.prepareGapless?.let { entry.item.id to it } }.toMap()))
         mutableQueue.value=state
     }
 
@@ -535,12 +622,26 @@ internal class UsbSessionOwner(val controller: UsbPlaybackController, private va
         if (!continuePlaying) focus.abandon()
         focusDenied = false; fileMode = true; queueIndex = index; selectedTrack = null; historyPlayId=UUID.randomUUID().toString();publishQueue()
         pendingPositionUs=positionUs
+        if (rendererSelected) {
+            sourceSelectionFailed = false
+            return true
+        }
         val entry = entries[index]
         var acquired: PcmTrack? = null
+        val prepareEpoch=librarySelection.get()
+        val preparation=com.evanna.player.network.CancelScope()
+        preparingSource=preparation;mutableSourcePreparing.value=true
+        if(prepareEpoch!=librarySelection.get())preparation.cancel()
         try {
-            withContext(Dispatchers.IO) { acquired = entry.track ?: entry.source.create() }
+            withContext(Dispatchers.IO) {
+                preparation.checkActive()
+                acquired = entry.track ?: entry.source.prepare?.invoke(preparation) ?: entry.source.create()
+                preparation.checkActive()
+            }
             entry.track = checkNotNull(acquired); selectedTrack = acquired
-            if (!controller.setPausedPosition(selectedTrack!!, minOf(positionUs, selectedTrack!!.format.durationUs ?: Long.MAX_VALUE))) return false
+            val track=checkNotNull(selectedTrack)
+            pendingPositionUs=if(track.seekable)minOf(positionUs,track.format.durationUs ?: Long.MAX_VALUE)else 0L
+            if (!controller.setPausedPosition(track,pendingPositionUs)) return false
             sourceSelectionFailed = false
             record(DiagnosticEvent.SOURCE_SELECTED)
             return if (continuePlaying && focus.held) playLocked() else true
@@ -550,8 +651,10 @@ internal class UsbSessionOwner(val controller: UsbPlaybackController, private va
             sourceSelectionFailed = true; focus.abandon(); throw cancelled
         } catch (_: Exception) {
             if (acquired != null) entry.track = acquired
-            sourceSelectionFailed = true; focus.abandon(); record(DiagnosticEvent.SOURCE_SELECTION_FAILED); return false
-        }
+            sourceSelectionFailed = !preparation.cancelled; focus.abandon()
+            if(sourceSelectionFailed)record(DiagnosticEvent.SOURCE_SELECTION_FAILED)
+            return false
+        } finally {if(preparingSource===preparation)preparingSource=null;mutableSourcePreparing.value=false}
     }
 
     private fun closeSources() {
@@ -567,6 +670,7 @@ internal class UsbSessionOwner(val controller: UsbPlaybackController, private va
     suspend fun pause(): Boolean = command(interruptSelection=true) {pauseLocked()}
 
     private suspend fun pauseLocked():Boolean {
+        if (rendererSelected) return true
         record(DiagnosticEvent.PAUSE)
         val completed=snapshot.value.state==UsbPlaybackState.ENDED
         val anchor=positionUs
@@ -582,6 +686,7 @@ internal class UsbSessionOwner(val controller: UsbPlaybackController, private va
     }
 
     suspend fun seekTo(positionUs: Long): Boolean = command(interruptSelection=true) {
+        if (rendererSelected) return@command false
         val track = selectedTrack?.takeIf { it.seekable && !sourceSelectionFailed } ?: return@command false
         require(positionUs >= 0)
         val position = minOf(positionUs, track.format.durationUs ?: Long.MAX_VALUE)

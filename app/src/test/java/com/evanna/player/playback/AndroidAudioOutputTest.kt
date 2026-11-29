@@ -153,7 +153,6 @@ class AndroidAudioOutputTest {
         val usb = object : UsbPlaybackOutput {
             override val description = "Uncalibrated USB"
             override fun plan(source: PcmFormat) = PlaybackPlan(source.sampleRate, 32, false, true)
-            override fun setEqualizer(bands: List<EqBand>, preampDb: Float) = Unit
             override fun prepareVolume() = false
             override fun start(source: PcmFormat): StreamInfo = error("USB must remain blocked")
             override fun readiness() = UsbPlaybackReadiness()
@@ -226,6 +225,35 @@ class AndroidAudioOutputTest {
             assertEquals(UsbPlaybackFailure.ROUTE_CHANGED, stopped.failure)
             assertEquals(1, androidOpens); assertEquals(0, usbOpens)
             assertTrue(sink.samples.all { it == 0f })
+        } finally { controller.close() }
+    }
+
+    @Test fun androidRouteChangingBetweenStartsIsReportedAndCanBeRetried() = runBlocking {
+        val requests = mutableListOf<Int?>()
+        var device = 7
+        val controller = UsbPlaybackController(openAndroidOutput = {
+            AndroidAudioOutput({ _, pinned -> requests += pinned; Sink(device) })
+        }) { error("No automatic USB fallback") }
+        val track = object : PcmTrack {
+            override val id = "android-startup-route"
+            override val format = this@AndroidAudioOutputTest.format
+            override fun open() = object : PcmReader {
+                override val format = this@AndroidAudioOutputTest.format
+                override fun read(target: ByteBuffer, maxFrames: Int) = 0
+                override fun requestCancel() = Unit
+                override fun close() = Unit
+            }
+            override fun close() = Unit
+        }
+        try {
+            assertTrue(controller.openAndroid())
+            assertTrue(controller.start(track))
+            assertTrue(controller.pause())
+            device = 8
+            assertFalse(controller.start(track))
+            assertEquals(UsbPlaybackFailure.ROUTE_CHANGED, controller.snapshot.value.failure)
+            assertTrue(controller.start(track))
+            assertEquals(listOf(null, 7, null), requests)
         } finally { controller.close() }
     }
 }

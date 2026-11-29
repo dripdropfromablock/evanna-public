@@ -27,6 +27,19 @@ inline FloatSampleStats inspectFloatSamples(const float* samples, size_t count) 
     return result;
 }
 
+// Quantize once after processing. Map +1 to the largest signed PCM sample.
+inline FloatSampleStats quantizeFloat64(const double* input, int32_t* output, size_t count) {
+    FloatSampleStats result;
+    for (size_t i = 0; i < count; ++i) {
+        const double value = input[i];
+        if (!std::isfinite(value)) { result.finite = false; return result; }
+        if (value < -1.0 || value > 1.0) ++result.clipped;
+        const double scaled = std::round(std::clamp(value, -1.0, 1.0) * 2147483648.0);
+        output[i] = static_cast<int32_t>(std::min(scaled, static_cast<double>(INT32_MAX)));
+    }
+    return result;
+}
+
 // Frames to put in each isochronous packet. For synchronous/adaptive endpoints:
 // 48000 Hz at 1000 packets/s gives 48 every time; 44100 Hz gives nine packets
 // of 44 then one of 45, so the long-run rate is exact. For asynchronous endpoints

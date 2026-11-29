@@ -9,15 +9,25 @@ internal interface PcmFormat {
     val significantBits: Int
     val channels: Int
     val sourceBits: Int? get() = significantBits
+    val sourceChannels: Int? get() = channels
+    val sourceLayout: String? get() = null
     val codec: String get() = "ANALYSIS_FIXTURE"
     val strictEligible: Boolean get() = true
     val durationUs: Long? get() = null
+}
+
+internal val PcmFormat.floatPcmBits: Int? get() = when {
+    codec.startsWith("PCM_F32") -> 32
+    codec.startsWith("PCM_F64") -> 64
+    else -> null
 }
 
 internal data class TrackPcmFormat(
     override val sampleRate: Int, override val significantBits: Int, override val channels: Int,
     override val sourceBits: Int?, override val codec: String, override val strictEligible: Boolean,
     override val durationUs: Long?,
+    override val sourceChannels: Int? = channels,
+    override val sourceLayout: String? = null,
 ) : PcmFormat {
     init {
         require(sampleRate in 8000..384000 && significantBits in listOf(16, 24, 32) && channels in 1..2)
@@ -30,7 +40,9 @@ internal data class TrackPcmFormat(
 
 internal interface PcmReader : Closeable {
     val format: PcmFormat
-    /** Fill at the buffer base without changing position/limit. Zero means EOF. */
+    val floating: Boolean get() = false
+    val decoderClippedSamples: Long get() = 0
+    /** Fill at the buffer base with S32 or, when [floating], float64 LE. Zero means EOF. */
     fun read(target: ByteBuffer, maxFrames: Int): Int
     fun seekTo(positionUs: Long) { check(positionUs == 0L) { "Source is not seekable" } }
     fun requestCancel()
@@ -45,6 +57,7 @@ internal interface PcmTrack : Closeable {
     /** Decoder boundaries verified for this codec/container; unknown trimming uses ordinary EOF. */
     val gaplessEligible: Boolean get() = false
     fun open(): PcmReader
+    fun open(cancel:com.evanna.player.network.CancelScope):PcmReader {cancel.checkActive();return open()}
     /** Release prepared resources while retaining a saved direct-file read grant for process restoration. */
     fun closeForRestore() = close()
 }

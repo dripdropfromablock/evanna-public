@@ -11,16 +11,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.ArrowDropDown
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.Clear
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.foundation.border
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.sp
 import com.evanna.player.EvannaType
@@ -28,8 +18,12 @@ import com.evanna.player.LocalLookStyle
 import com.evanna.player.PlayerIcons
 import com.evanna.player.ScreenBackHandler
 import com.evanna.player.SettingsLink
+import com.evanna.player.ShareCard
+import com.evanna.player.ShareSheet
 import com.evanna.player.UI_SETTINGS
 import com.evanna.player.EvannaDesign
+import com.evanna.player.counted
+import com.evanna.player.sidewaysPhone
 import com.evanna.player.ui.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -46,12 +40,12 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -120,7 +114,9 @@ internal fun rememberAddMusicFolder(): () -> Unit {
 internal fun LibraryScreen(onSelect: (LibraryContextRequest, (Boolean) -> Unit) -> Unit, onAdd: (String, (Boolean) -> Unit) -> Unit,
     onPlayNext: (String, (Boolean) -> Unit) -> Unit, bottomInset: Dp,
     searchMode: Boolean = false,onPlaylists:()->Unit={},onPlaylistSong:(String)->Unit={},onPlaylistAlbum:(LibraryFilter)->Unit={},onFavorites:()->Unit={},
-    onRecent:()->Unit={},onMostPlayed:()->Unit={}) {
+    onRecent:()->Unit={},onMostPlayed:()->Unit={}, nowPlaying: NowPlayingMark? = null,onSources:()->Unit={},
+    onEditSongTags: ((String) -> Unit)? = null, onEditAlbumTags: ((AlbumIdentity) -> Unit)? = null,
+) {
     val context = LocalContext.current
     val focus = LocalFocusManager.current
     val preferences = remember(context) { context.getSharedPreferences(UI_SETTINGS, 0) }
@@ -143,6 +139,8 @@ internal fun LibraryScreen(onSelect: (LibraryContextRequest, (Boolean) -> Unit) 
     var value by rememberSaveable { mutableStateOf<String?>(null) }
     var groupName by rememberSaveable { mutableStateOf("") }
     var albumArtist by rememberSaveable { mutableStateOf<String?>(null) }
+    var albumEdition by rememberSaveable { mutableStateOf<String?>(null) }
+    var editionPicker by rememberSaveable { mutableStateOf(false) }
     var parentKind by rememberSaveable { mutableStateOf<LibraryGroupKind?>(null) }
     var parentValue by rememberSaveable { mutableStateOf<String?>(null) }
     var parentName by rememberSaveable { mutableStateOf("") }
@@ -170,8 +168,21 @@ internal fun LibraryScreen(onSelect: (LibraryContextRequest, (Boolean) -> Unit) 
     val busy = LocalLibrary.scanning || LocalLibrary.managingFolders
     var selectionFailed by remember { mutableStateOf(false) }
     val rootFilter = LibraryFilter(search = search, sort = selectedSort ?: LibrarySort.TITLE)
-    val filter = rootFilter.copy(search = songAlbumSearch ?: search, kind = kind, value = value, albumArtist = albumArtist)
-    val selectedAlbum = AlbumIdentity(value, albumArtist)
+    val filter = rootFilter.copy(search = songAlbumSearch ?: search, kind = kind, value = value, albumArtist = albumArtist,
+        edition = albumEdition)
+    val selectedAlbum = AlbumIdentity(value, albumArtist, albumEdition)
+    val editions by produceState(emptyList<AlbumEdition>(), database, revision, kind, value, albumArtist) {
+        this.value = emptyList()
+        if (kind != LibraryGroupKind.ALBUM) return@produceState
+        try {
+            this.value = withContext(Dispatchers.IO) { database.albumEditions(selectedAlbum) }
+            if (albumEdition != null && this.value.none { it.album.edition == albumEdition }) albumEdition = null
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // Keep the album available even if its edition labels cannot be loaded.
+        }
+    }
     // Keep the collection's loaded pages and position while a detail page is open.
     val rootCursor = remember(view, rootFilter, revision) { mutableStateOf(LibraryPageCursor()) }
     val detailCursor = remember(view, filter, revision) { mutableStateOf(LibraryPageCursor()) }
@@ -201,13 +212,14 @@ internal fun LibraryScreen(onSelect: (LibraryContextRequest, (Boolean) -> Unit) 
     val songsView = kind != null || view in listOf(LibraryView.TRACKS,LibraryView.ADDED)
     val resultLabel = if (songsView) "songs" else view.label.lowercase()
     val muted = EvannaDesign.colorScheme.onSurfaceVariant
-    val studio = !LocalLookStyle.current.look.apple
 
     fun back() {
         kind = parentKind
         value = if (parentKind == null) null else parentValue
         groupName = if (parentKind == null) "" else parentName
         albumArtist = null
+        albumEdition = null
+        editionPicker = false
         parentKind = null
         songAlbumSearch = null
     }
@@ -254,6 +266,8 @@ internal fun LibraryScreen(onSelect: (LibraryContextRequest, (Boolean) -> Unit) 
         value = groupValue
         groupName = name
         albumArtist = taggedArtist
+        albumEdition = null
+        editionPicker = false
         songAlbumSearch = null
     }
     fun selectView(next: LibraryView) {
@@ -268,6 +282,12 @@ internal fun LibraryScreen(onSelect: (LibraryContextRequest, (Boolean) -> Unit) 
     manageFolder?.let {root -> FolderExclusionsDialog(root){manageFolder=null}}
     removeFolder?.let { root -> RemoveMusicFolderDialog(root, busy) { removeFolder = null } }
     if (showMusicFolders) MusicFoldersDialog { showMusicFolders = false }
+    if (editionPicker && editions.size > 1) {
+        AlbumEditionPicker(selectedAlbum, editions, { editionPicker = false }) {
+            albumEdition = it.edition
+            editionPicker = false
+        }
+    }
     trackInfo?.let { song -> LibraryTrackInfo(song) { trackInfo = null } }
     if (selectionFailed) AlertDialog(onDismissRequest = { selectionFailed = false },
         title = { Text("Couldn’t open song") },
@@ -302,8 +322,12 @@ internal fun LibraryScreen(onSelect: (LibraryContextRequest, (Boolean) -> Unit) 
             .first {it}
         cursor=cursor.copy(offset=next)
     }
+    val hasMorePages = shown?.let { page ->
+        page.total > (if (songsView) page.songs.size else page.groups.size)
+    } == true
+    val showAlphabet = alphabetic && (hasMorePages || scroll.canScrollBackward || scroll.canScrollForward)
     // The A–Z bar starts at the first list row, so the page lines above it keep the full width.
-    val barRoom = if (!alphabetic) 0.dp else if (searchMode) 16.dp else 28.dp
+    val barRoom = if (!showAlphabet) 0.dp else if (searchMode) 16.dp else 28.dp
     val rowsTop = remember(view) { mutableIntStateOf(-1) }
     LaunchedEffect(rowsTop) {
         snapshotFlow { rootScroll.layoutInfo.let { info -> info.visibleItemsInfo.firstOrNull { it.contentType == LIST_ROW }?.let { it.offset.y - info.viewportStartOffset } } }
@@ -320,26 +344,69 @@ internal fun LibraryScreen(onSelect: (LibraryContextRequest, (Boolean) -> Unit) 
     val windowHeight = LocalConfiguration.current.screenHeightDp.dp
     val stackAlbumActions = LocalConfiguration.current.screenWidthDp < 360 || LocalDensity.current.fontScale > 1.2f
     val libraryInsets = if (albumDetail) Modifier else Modifier.statusBarsPadding().padding(horizontal = 16.dp)
+    // On its side the Library's title and collection picker share one row (docs/mockups/library-sideways-eq-off.html, A).
+    val oneRow = libraryHome && sidewaysPhone()
+
+    /** An iOS pop-up button: a filled capsule with the choice and up-down chevrons, no outline. [compact] sits beside the title. */
+    @Composable
+    fun CollectionPicker(compact: Boolean) {
+        var collectionsOpen by remember { mutableStateOf(false) }
+        val shape = remember { SquirclePillShape() }
+        val fill = AppleColors.fill(LocalLookStyle.current.look.dark)
+        val choice = if (searchMode) "Search in ${view.label.lowercase()}" else view.label
+        Box(if (compact) Modifier else Modifier.fillMaxWidth()) {
+            if (compact) Box(Modifier.heightIn(min = 48.dp).clickable(enabled = !busy, role = Role.Button) { collectionsOpen = true },
+                contentAlignment = Alignment.Center) {
+                Row(Modifier.heightIn(min = 36.dp).clip(shape).background(fill).padding(horizontal = 14.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(choice, style = EvannaDesign.typography.bodyLarge, fontSize = 16.sp, maxLines = 1)
+                    Icon(PlayerIcons.ChevronUpDown, null, tint = muted, modifier = Modifier.size(16.dp))
+                }
+            } else Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                .clickable(enabled = !busy, role = Role.Button) { collectionsOpen = true }
+                .clip(shape).background(fill)
+                .padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(choice, style = EvannaDesign.typography.bodyLarge, fontSize = 17.sp, modifier = Modifier.weight(1f))
+                Icon(PlayerIcons.ChevronUpDown, null, tint = muted, modifier = Modifier.size(18.dp))
+            }
+            DropdownMenu(expanded = collectionsOpen, onDismissRequest = { collectionsOpen = false }, checkmarks = true) {
+                val collections = if (libraryHome) listOf(LibraryView.ALBUMS, LibraryView.ARTISTS, LibraryView.TRACKS, LibraryView.FOLDERS)
+                    else LibraryView.entries
+                DropdownChoices(collections, view, collectionsOpen, onSelect = { collection ->
+                    collectionsOpen = false
+                    selectView(collection)
+                }) { Text(it.label) }
+                if (libraryHome) DropdownMenuItem(text = { Text("Playlists") }, onClick = {
+                    collectionsOpen = false
+                    onPlaylists()
+                })
+                if (libraryHome) DropdownMenuItem(text = { Text("Manage music folders") }, onClick = {
+                    collectionsOpen = false
+                    showMusicFolders = true
+                })
+            }
+        }
+    }
     Box(Modifier.fillMaxSize().then(libraryInsets)) {
     CompositionLocalProvider(LocalBarRoom provides barRoom, LocalLineInset provides if (albumDetail) 16.dp else 0.dp) {
     LazyVerticalGrid(cells, Modifier.fillMaxSize(), state = scroll,
-        verticalArrangement = Arrangement.spacedBy(if (studio && libraryHome) 12.dp else 8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
         contentPadding = PaddingValues(top = if (albumDetail) 0.dp else if (libraryHome) 6.dp else 8.dp, bottom = 24.dp + bottomInset, end = barRoom)) {
         // Grid items get a fixed full width; the Box lets the button keep its own width at the start.
+        // iOS back buttons name the page they return to: the artist an album was opened from, or the list.
+        val backLabel = parentKind?.let { parentName.ifBlank { null } } ?: view.label
         if (kind != null && !albumDetail) line { Box {
-            TextButton(onClick = { back() }, modifier = Modifier.heightIn(min = 48.dp),
-                colors = ButtonDefaults.textButtonColors(EvannaDesign.colorScheme.onSurface)) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text("Back to ${parentKind?.name?.lowercase() ?: view.label.lowercase()}")
-            }
+            BackButton(backLabel, ::back)
         } }
         if (albumDetail) line(edgeToEdge = true) {
             val colors = EvannaDesign.colorScheme
-            val ink = ButtonDefaults.textButtonColors(colors.onSurface)
             val dark = LocalLookStyle.current.look.dark
             val barScrim = if (dark) Color.Black else Color.White
             val backInk = if (dark) Color.White else Color.Black
+            val canPlayAlbum = !busy && !loading && (shown?.total ?: 0) > 0
+            var menuOpen by remember(selectedAlbum) { mutableStateOf(false) }
+            var sharing by remember(selectedAlbum) { mutableStateOf<ShareCard.AlbumCard?>(null) }
+            var preparingShare by remember(selectedAlbum) { mutableStateOf(false) }
             Column(Modifier.fillMaxWidth()) {
                 BoxWithConstraints(Modifier.fillMaxWidth()) {
                     val heroHeight = minOf(maxWidth, windowHeight * 0.68f).coerceAtLeast(140.dp)
@@ -350,11 +417,47 @@ internal fun LibraryScreen(onSelect: (LibraryContextRequest, (Boolean) -> Unit) 
                         0f to barScrim.copy(alpha = 0.85f), 0.25f to barScrim.copy(alpha = 0.65f),
                         0.62f to Color.Transparent, 1f to colors.background,
                     )))
-                    TextButton(onClick = { back() }, modifier = Modifier.statusBarsPadding().padding(start = 12.dp),
-                        colors = ButtonDefaults.textButtonColors(backInk)) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("Back to ${parentKind?.name?.lowercase() ?: view.label.lowercase()}")
+                    Row(Modifier.fillMaxWidth().statusBarsPadding().padding(start = 4.dp, end = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        BackButton(backLabel, ::back, Modifier.weight(1f, fill = false), tint = backInk)
+                        Box(contentAlignment = Alignment.Center) {
+                            Box(Modifier.size(36.dp).background(backInk.copy(alpha = 0.14f), CircleShape))
+                            IconButton(onClick = { menuOpen = true }) {
+                                Icon(PlayerIcons.More, "Album actions", tint = backInk, modifier = Modifier.size(18.dp))
+                            }
+                            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                                if (editions.size > 1) DropdownMenuItem(text = { Text("Choose edition") }, onClick = {
+                                    menuOpen = false
+                                    editionPicker = true
+                                })
+                                DropdownMenuItem(text = { Text("Add to Playlist") }, enabled = canPlayAlbum, onClick = {
+                                    menuOpen = false
+                                    onPlaylistAlbum(filter)
+                                })
+                                onEditAlbumTags?.let { edit ->
+                                    DropdownMenuItem(text = { Text("Edit tags") }, enabled = canPlayAlbum, onClick = {
+                                        menuOpen = false
+                                        edit(selectedAlbum)
+                                    })
+                                }
+                                DropdownMenuItem(text = { Text("Share Album") }, enabled = !preparingShare, onClick = {
+                                    menuOpen = false
+                                    val shareName = groupName
+                                    preparingShare = true
+                                    personalScope.launch {
+                                        try {
+                                            sharing = withContext(Dispatchers.IO) {
+                                                val shareFilter = selectedAlbum.filter()
+                                                // shortcut: duration is omitted above 1,000 tracks; use an aggregate if large albums need it.
+                                                albumShareCard(shareName, database.albumSummary(selectedAlbum), database.page(limit = 1000, filter = shareFilter))
+                                            }
+                                        } catch (cancelled: CancellationException) { throw cancelled }
+                                        catch (_: Exception) { LocalLibrary.status = "The album could not be prepared. Try sharing again." }
+                                        finally { preparingShare = false }
+                                    }
+                                })
+                            }
+                        }
                     }
                 }
                 Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
@@ -363,41 +466,35 @@ internal fun LibraryScreen(onSelect: (LibraryContextRequest, (Boolean) -> Unit) 
                         modifier = Modifier.semantics { heading() })
                     shown?.albumSummary?.displayArtist?.let { Text(it, style = EvannaDesign.typography.titleMedium, color = muted, textAlign = TextAlign.Center) }
                     shown?.let { album ->
-                        val count = if (album.total == 1) "1 song" else "${album.total} songs"
-                        Text(listOfNotNull(album.albumSummary?.year?.toString(), count).joinToString(" · "),
-                            style = if (studio) EvannaType.technical else EvannaDesign.typography.bodyMedium,
+                        // The length shows once every track is loaded and has one, as on the Carousel.
+                        val songs = album.songs
+                        val lengthMs = if (cursor.base == 0 && songs.size >= album.total && songs.isNotEmpty() && songs.all { it.durationUs != null })
+                            songs.sumOf { it.durationUs ?: 0L } / 1000 else null
+                        Text(albumInfoLine(album.albumSummary?.year, album.total, lengthMs),
+                            style = EvannaDesign.typography.bodyMedium,
                             color = muted, modifier = Modifier.padding(bottom = 8.dp))
                     }
-                    val play: @Composable (Modifier) -> Unit = { actionModifier ->
-                        Button(onClick = { onSelect(LibraryContextRequest(filter,null,LibraryContextAction.PLAY_FIRST)) { selectionFailed=!it } },
-                            colors = ActionColors(colors.surfaceContainerHighest.copy(alpha = 0.74f), colors.onSurface),
-                            enabled = !busy && !loading && (shown?.total ?: 0)>0, modifier = actionModifier.heightIn(min=48.dp)) {
-                            Icon(Icons.Filled.PlayArrow,null,Modifier.size(18.dp));Spacer(Modifier.width(8.dp));Text("Play album")
-                        }
-                    }
-                    val shuffle: @Composable (Modifier) -> Unit = { actionModifier ->
-                        OutlinedButton(onClick = { onSelect(LibraryContextRequest(filter,null,LibraryContextAction.SHUFFLE)) { selectionFailed=!it } },
-                            colors = ink, enabled = !busy && !loading && (shown?.total ?: 0)>0, modifier = actionModifier.heightIn(min=48.dp)) {
-                            Icon(PlayerIcons.Shuffle,null,Modifier.size(18.dp));Spacer(Modifier.width(8.dp));Text("Shuffle album")
-                        }
-                    }
-                    if (stackAlbumActions) Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        play(Modifier.fillMaxWidth())
-                        shuffle(Modifier.fillMaxWidth())
-                    } else Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        play(Modifier.weight(1f))
-                        shuffle(Modifier.weight(1f))
-                    }
-                    TextButton(onClick = { onPlaylistAlbum(filter) }, enabled = !busy && !loading && (shown?.total ?: 0) > 0,
-                        modifier = Modifier.heightIn(min = 48.dp), colors = ink) { Text("Add album to playlist") }
+                    PlayShuffleButtons(enabled = canPlayAlbum, stacked = stackAlbumActions,
+                        onPlay = { onSelect(LibraryContextRequest(filter, null, LibraryContextAction.PLAY_FIRST)) { selectionFailed = !it } },
+                        onShuffle = { onSelect(LibraryContextRequest(filter, null, LibraryContextAction.SHUFFLE)) { selectionFailed = !it } })
+                }
+                sharing?.let { card ->
+                    ShareSheet(card, { artwork.album(selectedAlbum, ArtworkSize.LARGE) }) { sharing = null }
                 }
             }
         } else line {
             val title = if (kind != null) groupName else if (searchMode) "Search" else "Library"
             val canSort = (kind == null && view in listOf(LibraryView.ALBUMS, LibraryView.TRACKS)) ||
                 kind == LibraryGroupKind.FOLDER
-            Row(Modifier.heightIn(min = 56.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(title, style = EvannaDesign.typography.headlineSmall, fontWeight = FontWeight.Bold,
+            Row(Modifier.heightIn(min = if (oneRow) 48.dp else 56.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (oneRow) {
+                    // On its side, iOS shows a small title; the picker sits beside it.
+                    Text(title, style = EvannaDesign.typography.titleLarge, fontSize = 20.sp, fontWeight = FontWeight.Bold,
+                        modifier = Modifier.semantics { heading() })
+                    Spacer(Modifier.width(12.dp))
+                    CollectionPicker(compact = true)
+                    Spacer(Modifier.weight(1f))
+                } else Text(title, style = EvannaDesign.typography.headlineSmall, fontWeight = FontWeight.Bold,
                     modifier = Modifier.weight(1f).semantics { heading() })
                 if (albumHome || (canSort && !searchHome)) Box {
                     var menuOpen by remember { mutableStateOf(false) }
@@ -407,16 +504,15 @@ internal fun LibraryScreen(onSelect: (LibraryContextRequest, (Boolean) -> Unit) 
                         if (albumHome) Icon(PlayerIcons.LibraryLayout, "Library view: ${albumLayout.label}")
                         else Icon(PlayerIcons.Sort, "Sort: ${selectedSort?.let(::sortName) ?: "loading"}, saved for this view")
                     }
-                    DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                    DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }, checkmarks = true) {
                         if (albumHome) {
                             DropdownChoices(AlbumLayout.entries, albumLayout, menuOpen, onSelect = { layout ->
                                 albumLayout = layout
                                 preferences.edit().putString("album-layout", layout.name).apply()
                                 menuOpen = false
                             }) { Text(it.label) }
-                            HorizontalDivider()
-                            Text("Sort by", style = EvannaDesign.typography.labelMedium, color = muted,
-                                modifier = Modifier.padding(start = 14.dp, top = 8.dp))
+                            MenuDivider()
+                            MenuSectionTitle("Sort by")
                         }
                         DropdownChoices(allowedLibrarySorts(sortScope), selectedSort, menuOpen, enabled = selectedSort != null && !sortSaving,
                             onSelect = { sort ->
@@ -437,9 +533,7 @@ internal fun LibraryScreen(onSelect: (LibraryContextRequest, (Boolean) -> Unit) 
             }
         }
         if (searchMode) line {
-            val shape = if (studio) EvannaDesign.shapes.medium else EvannaDesign.shapes.extraLarge
-            val colors = EvannaDesign.colorScheme
-            TextField(value = filter.search, onValueChange = ::updateSearch,
+            SearchField(value = filter.search, onValueChange = ::updateSearch,
                 placeholder = when {
                     kind != null -> "Search songs in this collection"
                     view == LibraryView.FOLDERS -> "Filter songs in a folder"
@@ -447,48 +541,11 @@ internal fun LibraryScreen(onSelect: (LibraryContextRequest, (Boolean) -> Unit) 
                     view == LibraryView.TRACKS -> "Search songs by title, artist or album"
                     else -> "Search ${view.label.lowercase()}"
                 },
-                leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
-                trailingIcon = if (filter.search.isNotEmpty()) ({
-                    IconButton(onClick = { updateSearch("") }, modifier = Modifier.semantics { contentDescription = "Clear search" }) {
-                        Icon(Icons.Filled.Clear, contentDescription = null)
-                    }
-                }) else null,
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }),
-                shape = shape,
-                colors = if (studio) fieldColors() else fieldColors(colors.surfaceContainerHighest, colors.surfaceContainerHighest),
-                modifier = Modifier.fillMaxWidth().then(if (studio) Modifier.border(1.dp, colors.outlineVariant, shape) else Modifier))
+                modifier = Modifier.fillMaxWidth())
         }
-        if (libraryHome || (searchMode && kind == null && !searchHome)) line {
-            var collectionsOpen by remember { mutableStateOf(false) }
-            val shape = EvannaDesign.shapes.small
-            Box(Modifier.fillMaxWidth()) {
-                Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(shape)
-                    .border(1.dp, EvannaDesign.colorScheme.outlineVariant, shape)
-                    .clickable(enabled = !busy, role = Role.Button) { collectionsOpen = true }
-                    .padding(horizontal = 14.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(if (searchMode) "Search in ${view.label.lowercase()}" else view.label,
-                        style = EvannaDesign.typography.bodyLarge, modifier = Modifier.weight(1f))
-                    Icon(Icons.Filled.ArrowDropDown, null, tint = muted)
-                }
-                DropdownMenu(expanded = collectionsOpen, onDismissRequest = { collectionsOpen = false }) {
-                    val collections = if (libraryHome) listOf(LibraryView.ALBUMS, LibraryView.ARTISTS, LibraryView.TRACKS, LibraryView.FOLDERS)
-                        else LibraryView.entries
-                    DropdownChoices(collections, view, collectionsOpen, onSelect = { collection ->
-                        collectionsOpen = false
-                        selectView(collection)
-                    }) { Text(it.label) }
-                    if (libraryHome) DropdownMenuItem(text = { Text("Playlists") }, onClick = {
-                        collectionsOpen = false
-                        onPlaylists()
-                    })
-                    if (libraryHome) DropdownMenuItem(text = { Text("Manage music folders") }, onClick = {
-                        collectionsOpen = false
-                        showMusicFolders = true
-                    })
-                }
-            }
-        }
+        if (!oneRow && (libraryHome || (searchMode && kind == null && !searchHome))) line { CollectionPicker(compact = false) }
+        if(libraryHome)line {SettingsLink("Sources","Music servers and audio links",onClick=onSources)}
         if (searchHome) {
             line {
                 Text("Quick access", style = EvannaDesign.typography.titleSmall, modifier = Modifier.semantics { heading() })
@@ -496,6 +553,7 @@ internal fun LibraryScreen(onSelect: (LibraryContextRequest, (Boolean) -> Unit) 
             line { SettingsLink("Favorites", onClick = onFavorites) }
             line { SettingsLink("Recently played", onClick = onRecent) }
             line { SettingsLink("Most played", onClick = onMostPlayed) }
+            line { SettingsLink("Sources", "Music servers and audio links", onClick = onSources) }
             line {
                 Text("Browse", style = EvannaDesign.typography.titleSmall, modifier = Modifier.semantics { heading() })
             }
@@ -514,18 +572,24 @@ internal fun LibraryScreen(onSelect: (LibraryContextRequest, (Boolean) -> Unit) 
         // "All is well" notes are left out to save room; scan progress, results and errors still show.
         if (!LocalLibrary.statusIsIdle) line { Text(LocalLibrary.status, style = EvannaDesign.typography.bodySmall, color = muted) }
         if(view==LibraryView.ADDED && kind==null)line {Text("Sorted by when Evanna first saved the song. Existing songs share the upgrade date.",style=EvannaDesign.typography.bodySmall,color=muted)}
-        if (loading && !changingSearchLetter && shown == null) line {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(if (searchMode && filter.search.isNotBlank()) "Searching…" else "Loading library…",
-                    style = EvannaDesign.typography.bodySmall, color = muted)
-                LinearProgressIndicator(Modifier.fillMaxWidth())
+        // Placeholders shaped like what is coming, instead of a spinner; screen readers still hear what is happening.
+        if (loading && !changingSearchLetter && shown == null) {
+            val waiting = if (searchMode && filter.search.isNotBlank()) "Searching…" else "Loading library…"
+            val tiles = view == LibraryView.ALBUMS && kind == null && !(albumHome && albumLayout == AlbumLayout.LIST)
+            if (tiles) items(6, key = { "skeleton $it" }) { index ->
+                SkeletonTile(Modifier.clearAndSetSemantics { if (index == 0) contentDescription = waiting })
+            } else for (index in 0 until 8) line(key = "skeleton $index") {
+                SkeletonRow(cover = if (searchMode) 44.dp else 52.dp,
+                    modifier = Modifier.clearAndSetSemantics { if (index == 0) contentDescription = waiting })
             }
         }
         if(!searchHome && cursor.base>0)line {TextButton(onClick={cursor=LibraryPageCursor()},modifier=Modifier.heightIn(min=48.dp)){Text("Start of list")}}
-        // Albums go directly from the filters to the covers. Other lists keep their count.
-        shown?.takeIf { it.total > 0 && !searchHome && (searchMode || kind != null || view != LibraryView.ALBUMS) }?.let {
-            line { Text("${it.total} $resultLabel",
-                style = if (studio) EvannaType.technical else EvannaDesign.typography.titleSmall, color = muted) }
+        // Albums go directly from the filters to the covers, and an album's page already counts its songs at the top.
+        // Other lists keep their count.
+        shown?.takeIf { it.total > 0 && !searchHome && !(albumDetail && filter.search.isBlank()) &&
+            (searchMode || kind != null || view != LibraryView.ALBUMS) }?.let {
+            line { Text(counted(it.total, resultLabel),
+                style = EvannaDesign.typography.titleSmall, color = muted) }
         }
         if (failed == request) line {
             Column {
@@ -534,12 +598,11 @@ internal fun LibraryScreen(onSelect: (LibraryContextRequest, (Boolean) -> Unit) 
             }
         }
         if(kind in listOf(LibraryGroupKind.ARTIST,LibraryGroupKind.GENRE,LibraryGroupKind.COMPOSER)) {
-            line {Row(horizontalArrangement=Arrangement.spacedBy(12.dp)) {
-                Button(onClick={onSelect(LibraryContextRequest(filter,null,LibraryContextAction.PLAY_FIRST)){selectionFailed=!it}},
-                    enabled=!busy && !loading && (shown?.total ?: 0)>0,modifier=Modifier.heightIn(min=48.dp)){Text("Play all")}
-                OutlinedButton(onClick={onSelect(LibraryContextRequest(filter,null,LibraryContextAction.SHUFFLE)){selectionFailed=!it}},
-                    enabled=!busy && !loading && (shown?.total ?: 0)>0,modifier=Modifier.heightIn(min=48.dp)){Text("Shuffle")}
-            }}
+            line {
+                PlayShuffleButtons(enabled = !busy && !loading && (shown?.total ?: 0) > 0, stacked = stackAlbumActions,
+                    onPlay = { onSelect(LibraryContextRequest(filter, null, LibraryContextAction.PLAY_FIRST)) { selectionFailed = !it } },
+                    onShuffle = { onSelect(LibraryContextRequest(filter, null, LibraryContextAction.SHUFFLE)) { selectionFailed = !it } })
+            }
             if(kind==LibraryGroupKind.ARTIST)line {ArtistAlbums(value,search,revision,!busy) {group ->
                 open(LibraryGroupKind.ALBUM,group.value,group.value ?: "Unknown album",group.albumArtist)
             }}
@@ -578,7 +641,6 @@ internal fun LibraryScreen(onSelect: (LibraryContextRequest, (Boolean) -> Unit) 
                                 modifier = Modifier.padding(vertical = 8.dp).semantics { heading() })
                         }
                         val albumTrack = kind == LibraryGroupKind.ALBUM
-                        val compactRow = searchMode || albumTrack
                         val duration = song.durationUs?.let { com.evanna.player.playbackTime(it / 1000) }
                         LibrarySongRow(song, enabled = !busy && !loading, scope = personalScope,
                             onPlay = {
@@ -587,7 +649,8 @@ internal fun LibraryScreen(onSelect: (LibraryContextRequest, (Boolean) -> Unit) 
                                 }
                             },
                             onAdd = onAdd, onPlayNext = onPlayNext, onPlaylistSong = onPlaylistSong,
-                            onTrackInfo = { trackInfo = song },
+                            onTrackInfo = { trackInfo = song }, swipeToQueue = true,
+                            onEditTags = onEditSongTags?.takeIf { song.startFrame == null }?.let { edit -> { edit(song.id) } },
                             onOpenAlbum = song.album?.takeUnless { albumTrack || it.isBlank() }?.let { album ->
                                 {
                                     open(LibraryGroupKind.ALBUM, album, album, song.musicTags.albumArtist?.takeIf { it.isNotEmpty() })
@@ -596,31 +659,26 @@ internal fun LibraryScreen(onSelect: (LibraryContextRequest, (Boolean) -> Unit) 
                                 }
                             },
                         ) {
-                            if (albumTrack) {
-                                val number = song.musicTags.trackNumber
-                                Text(number?.toString().orEmpty(), color = muted, style = EvannaDesign.typography.bodyMedium,
-                                    modifier = Modifier.widthIn(min = 28.dp).semantics {
-                                        if (number != null) contentDescription = "Track $number"
-                                    })
-                            } else {
+                            // Album tracks match the Carousel's; other songs are two lines, as in Search (docs/mockups/song-rows.html, A).
+                            if (albumTrack) AlbumTrackCells(song, song.musicTags.trackNumber ?: (cursor.base + index + 1),
+                                albumArtist ?: shown.albumSummary?.displayArtist, nowPlaying?.takeIf { it.matches(song) }?.playing)
+                            else {
                                 LibraryArtwork("song:${song.id}", revision, Modifier.size(if (searchMode) 44.dp else 52.dp)) { artwork.song(song.id) }
-                            }
-                            Column(Modifier.weight(1f).padding(start = if (albumTrack) 0.dp else 12.dp)) {
-                                Text(song.title, style = EvannaDesign.typography.bodyLarge, fontWeight = FontWeight.Medium,
-                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                val subtitle = if (albumTrack) song.artist else listOfNotNull(song.artist, song.album).joinToString(" · ")
-                                subtitle?.takeIf { it.isNotBlank() }?.let {
-                                    Text(it, style = EvannaDesign.typography.bodyMedium, color = muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                                    Text(song.title, style = EvannaDesign.typography.bodyLarge, fontWeight = FontWeight.Medium,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    listOfNotNull(song.artist, song.album).joinToString(" · ").takeIf { it.isNotBlank() }?.let {
+                                        Text(it, style = EvannaDesign.typography.bodyMedium, color = muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                    if (!song.available) Text("Unavailable · reconnect or rescan the folder",
+                                        style = EvannaDesign.typography.bodySmall, color = muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
-                                if (!song.available || !compactRow) Text(if (!song.available) "Unavailable · reconnect or rescan the folder" else
-                                    "${song.codec ?: "Unknown format"} · ${song.rate?.let { "$it Hz" } ?: "rate unknown"} · ${duration ?: "Duration unknown"}",
-                                    style = EvannaDesign.typography.bodySmall, color = muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                if (duration != null) Text(duration, style = EvannaType.playbackTime, color = muted,
+                                    maxLines = 1, modifier = Modifier.padding(start = 6.dp))
                             }
-                            if (compactRow && duration != null) Text(duration,
-                                style = if (studio) EvannaType.technical else EvannaDesign.typography.labelSmall, color = muted,
-                                maxLines = 1, modifier = Modifier.padding(start = 6.dp))
                         }
-                        if (studio) HorizontalDivider(color = EvannaDesign.colorScheme.outlineVariant.copy(alpha = 0.32f))
+                        // The grid leaves 8 dp between rows; drawing the line 4 dp lower centres it in that gap.
+                        if (albumTrack) AlbumTrackDivider(Modifier.offset(y = 4.dp))
                     }
                 }
             } else if (view == LibraryView.ALBUMS) {
@@ -644,7 +702,7 @@ internal fun LibraryScreen(onSelect: (LibraryContextRequest, (Boolean) -> Unit) 
                         }
                         Column(Modifier.weight(1f).padding(start = 12.dp)) {
                             Text(name, style = EvannaDesign.typography.bodyLarge, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text("${group.count} songs${if (group.value == null) " · tag missing" else ""}", style = EvannaDesign.typography.bodyMedium, color = muted)
+                            Text("${counted(group.count, "songs")}${if (group.value == null) " · tag missing" else ""}", style = EvannaDesign.typography.bodyMedium, color = muted)
                         }
                     }
                 }
@@ -669,8 +727,8 @@ internal fun LibraryScreen(onSelect: (LibraryContextRequest, (Boolean) -> Unit) 
                 }
             }
             if (shown.total == 0 && !loading && shown.roots.isEmpty() && !searchMode && kind == null && view != LibraryView.FOLDERS) line { Box {
-                FilledTonalButton(onClick = { showMusicFolders = true }, modifier = Modifier.heightIn(min = 48.dp)) {
-                    Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                Button(onClick = { showMusicFolders = true }, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Icon(PlayerIcons.Plus, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
                     Text("Manage music folders")
                 }
@@ -684,7 +742,50 @@ internal fun LibraryScreen(onSelect: (LibraryContextRequest, (Boolean) -> Unit) 
             .alpha(if (scroll.canScrollBackward) 1f else 0f).background(colors.background))
     }
     // As in the mockup the bar sits 2 dp from the screen edge, 14 dp into the page margin, with the letters 16 dp in.
-    if(alphabetic && shown?.total!=0)AlphabeticIndex({rowsTop.intValue},
+    if(showAlphabet && (shown?.total ?: 0) > 0)AlphabeticIndex({rowsTop.intValue},
         Modifier.align(Alignment.TopEnd).offset(x=14.dp).padding(bottom=bottomInset), slim = searchMode) {jump=it}
+    }
+}
+
+/** An iOS back button: a chevron and the name of the page it returns to, in the accent colour or [tint]. */
+@Composable
+private fun BackButton(label: String, onClick: () -> Unit, modifier: Modifier = Modifier,
+    tint: Color = EvannaDesign.colorScheme.primary,
+) {
+    TextButton(onClick = onClick, modifier = modifier.heightIn(min = 48.dp), colors = ButtonDefaults.textButtonColors(tint)) {
+        Icon(PlayerIcons.ChevronLeft, contentDescription = null, modifier = Modifier.size(20.dp))
+        Spacer(Modifier.width(2.dp))
+        Text(label, style = EvannaDesign.typography.bodyLarge, fontSize = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.widthIn(max = 240.dp).clearAndSetSemantics { contentDescription = "Back to $label" })
+    }
+}
+
+/** Play in the accent colour and Shuffle in gray, side by side, or one above the other when [stacked]. */
+@Composable
+internal fun PlayShuffleButtons(enabled: Boolean, onPlay: () -> Unit, onShuffle: () -> Unit, modifier: Modifier = Modifier,
+    stacked: Boolean = false,
+) {
+    val colors = EvannaDesign.colorScheme
+    val play: @Composable (Modifier) -> Unit = { size ->
+        Button(onClick = onPlay, enabled = enabled, colors = ActionColors(colors.primary, colors.onPrimary), modifier = size) {
+            Icon(PlayerIcons.Play, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("Play", fontWeight = FontWeight.SemiBold)
+        }
+    }
+    val shuffle: @Composable (Modifier) -> Unit = { size ->
+        Button(onClick = onShuffle, enabled = enabled, colors = ActionColors(colors.onSurface.copy(alpha = 0.12f), colors.onSurface),
+            modifier = size) {
+            Icon(PlayerIcons.Shuffle, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("Shuffle", fontWeight = FontWeight.SemiBold)
+        }
+    }
+    if (stacked) Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        play(Modifier.fillMaxWidth())
+        shuffle(Modifier.fillMaxWidth())
+    } else Row(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        play(Modifier.weight(1f))
+        shuffle(Modifier.weight(1f))
     }
 }

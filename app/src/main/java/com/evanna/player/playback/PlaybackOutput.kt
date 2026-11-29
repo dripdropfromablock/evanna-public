@@ -20,6 +20,7 @@ internal interface PlaybackOutput {
     fun ready(): Boolean
     fun stats(): StreamStats
     fun write(buffer: ByteBuffer, frames: Int): Int
+    fun writeFloating(buffer: ByteBuffer, frames: Int): Int = error("This output does not accept float PCM")
     fun drain(): Boolean
     fun stop(): Boolean
     fun close()

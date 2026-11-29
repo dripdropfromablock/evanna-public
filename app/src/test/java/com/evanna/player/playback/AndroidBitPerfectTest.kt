@@ -11,16 +11,20 @@ class AndroidBitPerfectTest {
     private val mp3 = TrackPcmFormat(96000, 32, 2, null, "MP3", false, 1_000_000)
 
     /** Records the integers it is given; plays at the source rate like Android's bit-perfect mixer. */
-    private class Sink(override val bitPerfect: Boolean = true, override val encodingBits: Int = 24) : AndroidTrackSink {
+    private class Sink(override val bitPerfect: Boolean = true, override val encodingBits: Int = 24,
+        override val preferredMixerDeviceId: Int? = 3,
+    ) : AndroidTrackSink {
         override val sampleRate = 96000
         override val channels = 2
         override val primingFrames = 0
         override val deviceId = 3
         override val deviceType = 11
-        override val routeChanged = false
+        override var routeChanged = false
         override val playbackHead = 0
         override val underruns = 0
         var playing = false
+        var mixerPreferenceCleared = false
+        override fun clearMixerPreference() { mixerPreferenceCleared = true }
         val written = mutableListOf<Int>()
         override fun play() { playing = true }
         override fun ready() = playing
@@ -70,6 +74,34 @@ class AndroidBitPerfectTest {
         assertTrue(playbackSignalStatus(UsbPlaybackSnapshot(route = PlaybackRoute.ANDROID, androidStream = info)).contains("bit-perfect USB mixer"))
         assertTrue(runCatching { AndroidAudioOutput({ _, _ -> Sink(bitPerfect = false) }, bitPerfect = true).startOutput(flac24) }.isFailure)
         assertTrue(runCatching { AndroidAudioOutput({ _, _ -> Sink() }, bitPerfect = true).startOutput(mp3) }.isFailure)
+    }
+
+    @Test fun aDifferentStartupDeviceIsRejectedBeforeTheFirstMusicWrite() {
+        val sink = Sink(preferredMixerDeviceId = 9)
+        val output = AndroidAudioOutput({ _, _ -> sink }, bitPerfect = true)
+        try {
+            assertThrows(AndroidOutputRouteChanged::class.java) { output.startOutput(flac24) }
+            val pcm = ByteBuffer.allocateDirect(8).order(ByteOrder.LITTLE_ENDIAN)
+            assertEquals(-1, output.write(pcm, 1))
+            assertTrue(sink.written.isEmpty())
+            assertTrue(output.stop())
+            assertTrue(sink.mixerPreferenceCleared)
+        } finally { output.close() }
+    }
+
+    @Test fun aLostMixerRouteStopsMusicAndClearsThePreferenceOnStop() {
+        val sink = Sink()
+        val output = AndroidAudioOutput({ _, _ -> sink }, bitPerfect = true)
+        try {
+            output.startOutput(flac24)
+            val pcm = ByteBuffer.allocateDirect(8).order(ByteOrder.LITTLE_ENDIAN)
+            assertEquals(1, output.write(pcm, 1))
+            sink.routeChanged = true
+            assertEquals(-1, output.write(pcm, 1))
+            assertEquals(2, sink.written.size)
+            assertTrue(output.stop())
+            assertTrue(sink.mixerPreferenceCleared)
+        } finally { output.close() }
     }
 
     @Test fun theExplicitRouteRefusesConversionAndTheOrdinaryRouteIsUnchanged() = runBlocking {

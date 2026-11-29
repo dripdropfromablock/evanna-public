@@ -28,6 +28,28 @@ class PlaybackQueueTest {
             assertFalse(owner.favoriteCurrent(owner.queue.value.current!!.id){error("No library ID")})
         }finally {owner.close()}
     }
+    @Test fun retaggingRefreshesTheCurrentLibraryItemWithoutRestartingItsOutput() = runBlocking {
+        val output = Output().apply { block = true }
+        val owner = UsbSessionOwner(UsbPlaybackController { output }, Focus())
+        try {
+            assertTrue(owner.open(7))
+            assertTrue(owner.libraryContext { ContextQueue(listOf(entry("Playing"), entry("Other")), 0) })
+            assertTrue(output.writing.await(5, TimeUnit.SECONDS))
+            val before = owner.queue.value
+            val id = "library:Playing"
+            val updated = com.evanna.player.library.LibrarySong(id, "content://fixture", "Edited title", "Edited artist",
+                "Edited album", 1_000_000, "flac", 48000, true)
+            owner.refreshLibraryMetadata(setOf(id)) { requested -> updated.takeIf { requested == id } }
+            val after = owner.queue.value
+            assertEquals(before.current?.copy(title = "Edited title", artist = "Edited artist", album = "Edited album"), after.current)
+            assertEquals(before.items[1], after.items[1])
+            assertEquals(before.index, after.index)
+            assertEquals(before.playOrder, after.playOrder)
+            assertEquals(1, output.starts)
+            assertEquals(1L, output.stopped.count)
+        } finally { owner.close() }
+    }
+
     private val format = TrackPcmFormat(48000, 16, 2, 16, "FLAC", true, 1000000)
     private class Focus : PlaybackFocus {
         override var held = false
@@ -44,7 +66,6 @@ class PlaybackQueueTest {
         override var usbVolume: VolumeRange? = null
         var volumeAction: () -> Unit = {}
         var stopAction: () -> Unit = {}
-        override fun setEqualizer(bands: List<EqBand>, preampDb: Float) = Unit
         override fun plan(source: PcmFormat) = PlaybackPlan(source.sampleRate, source.significantBits, false, true)
         override fun prepareVolume() = true
         override fun start(source: PcmFormat): StreamInfo {
@@ -167,6 +188,20 @@ class PlaybackQueueTest {
             assertEquals(UsbPlaybackState.CLOSED,owner.snapshot.value.state)
         } finally { owner.close() }
     }
+    @Test fun appendingAnAlbumPreservesItsTrackOrderAndCurrentTrack() = runBlocking {
+        val owner = UsbSessionOwner(UsbPlaybackController { Output() }, Focus())
+        try {
+            owner.enqueue(entry("Current"))
+            owner.enqueue(entry("Earlier queue item"))
+            val current = owner.queue.value.current?.id
+            assertTrue(owner.enqueueSelection(next = false) { listOf(entry("Disc 1"), entry("Disc 2")) })
+            assertEquals(listOf("Current", "Earlier queue item", "Disc 1", "Disc 2"), owner.queue.value.items.map { it.title })
+            assertEquals(current, owner.queue.value.current?.id)
+        } finally {
+            owner.close()
+        }
+    }
+
     @Test fun pauseDuringContextLookupCancelsItsPlayIntentBeforeMutation() = runBlocking {
         val owner=UsbSessionOwner(UsbPlaybackController {Output()},Focus())
         val entered=CountDownLatch(1);val release=CountDownLatch(1)
