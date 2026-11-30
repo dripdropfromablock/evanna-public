@@ -24,6 +24,13 @@ Screenshots from the v1.6 development build on an Android emulator.
 | --- | --- |
 | <img src="docs/assets/showcase/audio-quality.jpg" width="235" alt="Sound path sheet tracing the music file through Evanna, Android, and the phone speaker"> | <img src="docs/assets/showcase/equalizer.jpg" width="235" alt="Evanna equalizer with a response curve and band controls"> |
 
+## New in v1.7.2
+
+- **Album artwork.** Albums without artwork get a recognizable sleeve across Library, album detail and Carousel.
+- **First library import.** Add a music folder directly from the empty Library.
+- **Search.** The strongest matching local track appears above the other results.
+- **Peer-to-peer.** Soulseek and Torrents have aligned headers. Soulseek explains the account requirement before the sign-in fields.
+
 ## New in v1.7.1
 
 - **Soulseek search.** Search directly in Evanna. Filter tracks by text, format or open upload slots, switch to grouped Albums, and browse a track’s album or peer from its menu.
@@ -122,7 +129,7 @@ Install JDK 17, Android SDK 36, NDK `28.2.13676358`, and CMake `3.22.1`. Configu
 This checkout also needs Rust for Soulseek. Install stable Rust via rustup and add the Android target for the APK you build. Use `aarch64-linux-android` for the default ARM64 APK. For all four APKs, also add `armv7-linux-androideabi`, `i686-linux-android` and `x86_64-linux-android`. On Windows, install `stable-x86_64-pc-windows-gnu` and pass `--toolchain stable-x86_64-pc-windows-gnu` to `rustup target add`.
 
 ```powershell
-git clone --branch v1.7.1 https://github.com/dripdropfromablock/evanna-public.git
+git clone --branch v1.7.2 https://github.com/dripdropfromablock/evanna-public.git
 cd evanna-public
 .\gradlew.bat :app:assembleDebug
 ```
@@ -176,16 +183,16 @@ Distribute the matching complete source and build materials alongside APK releas
 
 Bump Android's version code and version name, build the supported APKs, and sign them using the same release signing key as the previous build. Run `aapt dump badging` on the final APKs to confirm the package is `com.evanna.player` and record each APK's exact version code, version name, and native ABI. Verify that a previous release installation upgrades in place.
 
-Attach the APKs, matching source archive, `evanna-update.json` and `SHA256SUMS.txt` to the same stable release on [Evanna's public GitHub repository](https://github.com/dripdropfromablock/evanna-public/releases). The updater matches the asset names exactly and picks the first matching entry in the phone's supported ABI order. Here is the v1.7.1 manifest.
+Attach the APKs, matching source archive, `evanna-update.json` and `SHA256SUMS.txt` to the same stable release on [Evanna's public GitHub repository](https://github.com/dripdropfromablock/evanna-public/releases). The updater matches the asset names exactly and picks the first matching entry in the phone's supported ABI order. Here is the v1.7.2 manifest.
 
 ```json
 {
-  "versionName": "1.7.1",
+  "versionName": "1.7.2",
   "apks": {
-    "arm64-v8a": { "assetName": "evanna-1.7.1-arm64-v8a.apk", "versionCode": 9 },
-    "armeabi-v7a": { "assetName": "evanna-1.7.1-armeabi-v7a.apk", "versionCode": 9 },
-    "x86": { "assetName": "evanna-1.7.1-x86.apk", "versionCode": 9 },
-    "x86_64": { "assetName": "evanna-1.7.1-x86_64.apk", "versionCode": 9 }
+    "arm64-v8a": { "assetName": "evanna-1.7.2-arm64-v8a.apk", "versionCode": 10 },
+    "armeabi-v7a": { "assetName": "evanna-1.7.2-armeabi-v7a.apk", "versionCode": 10 },
+    "x86": { "assetName": "evanna-1.7.2-x86.apk", "versionCode": 10 },
+    "x86_64": { "assetName": "evanna-1.7.2-x86_64.apk", "versionCode": 10 }
   }
 }
 ```

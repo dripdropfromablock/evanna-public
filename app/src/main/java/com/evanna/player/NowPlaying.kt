@@ -729,7 +729,8 @@ private fun CompactHeader(state: PlayerPresentation, cover: Bitmap?, more: @Comp
         ArtworkImage(cover, Modifier.size(54.dp).then(artwork).shadow(4.dp, SmallCoverShape)
             .controlFocus(interaction, SmallCoverShape)
             .clickable(interaction, indication = null, role = Role.Button, onClick = onShowSong)
-            .semantics { contentDescription = "Return to Now Playing" }.pressScale(interaction), SmallCoverShape)
+            .semantics { contentDescription = "Return to Now Playing" }.pressScale(interaction), SmallCoverShape,
+            albumKey = state.albumKey)
         Column(Modifier.weight(1f).padding(start = 14.dp)) {
             Text(state.title.ifBlank { "Local audio file" }, style = HeaderTitle, color = Pv1, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(state.artist?.takeIf { it.isNotBlank() } ?: "Unknown artist", style = HeaderArtist, color = Pv2, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -1730,7 +1731,7 @@ private fun QueueRow(item: PlayerQueueItem, played: Boolean, state: PlayerPresen
             .clickable(interaction, indication = null, enabled = state.connected, onClickLabel = "Play this song") { onSelect(item.id) }
             .semantics { if (actions.isNotEmpty()) customActions = actions },
             verticalAlignment = Alignment.CenterVertically) {
-            LibraryArtwork(item.id, 0, Modifier.size(48.dp), SmallCoverShape) { loadArtwork(item.id) }
+            LibraryArtwork(item.id, 0, Modifier.size(48.dp), SmallCoverShape, albumKey = item.albumKey) { loadArtwork(item.id) }
             Column(Modifier.weight(1f).padding(start = 12.dp).pressScale(interaction)) {
                 Text(item.title, style = HeaderTitle, color = Pv1, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(item.artist?.takeIf { it.isNotBlank() } ?: "Unknown artist", style = RowArtist, color = Pv2, maxLines = 1, overflow = TextOverflow.Ellipsis)

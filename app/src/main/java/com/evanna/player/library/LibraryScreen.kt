@@ -410,7 +410,8 @@ internal fun LibraryScreen(onSelect: (LibraryContextRequest, (Boolean) -> Unit) 
             Column(Modifier.fillMaxWidth()) {
                 BoxWithConstraints(Modifier.fillMaxWidth()) {
                     val heroHeight = minOf(maxWidth, windowHeight * 0.68f).coerceAtLeast(140.dp)
-                    LibraryArtwork(selectedAlbum.key, revision, Modifier.fillMaxWidth().height(heroHeight), RectangleShape) {
+                    LibraryArtwork(selectedAlbum.key, revision, Modifier.fillMaxWidth().height(heroHeight), RectangleShape,
+                        albumKey = selectedAlbum.key) {
                         artwork.album(selectedAlbum, ArtworkSize.LARGE)
                     }
                     Box(Modifier.matchParentSize().background(Brush.verticalGradient(
@@ -727,10 +728,10 @@ internal fun LibraryScreen(onSelect: (LibraryContextRequest, (Boolean) -> Unit) 
                 }
             }
             if (shown.total == 0 && !loading && shown.roots.isEmpty() && !searchMode && kind == null && view != LibraryView.FOLDERS) line { Box {
-                Button(onClick = { showMusicFolders = true }, modifier = Modifier.heightIn(min = 48.dp)) {
+                Button(onClick = addFolder, enabled = !busy, modifier = Modifier.heightIn(min = 48.dp)) {
                     Icon(PlayerIcons.Plus, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
-                    Text("Manage music folders")
+                    Text("Add music folder")
                 }
             } }
         }

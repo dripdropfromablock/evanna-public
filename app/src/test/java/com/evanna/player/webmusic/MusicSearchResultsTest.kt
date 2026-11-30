@@ -13,6 +13,23 @@ import java.util.concurrent.TimeUnit
 
 class MusicSearchResultsTest {
     @Test
+    fun topLocalTrackPrefersExactThenFirstPrefixAndKeepsGroupedCopies() {
+        val first = SearchTrack("library", "1", "Glass Harbor", "Artist", "Album", "", libraryId = "1")
+        val second = first.copy(id = "2", title = "Glass Beach", libraryId = "2")
+        val exact = first.copy(id = "3", title = "Glass", libraryId = "3")
+        val remote = exact.copy(provider = "archive", id = "remote", libraryId = null)
+        val firstGroup = listOf(first)
+        val secondGroup = listOf(second)
+        val exactGroup = listOf(exact, remote)
+        val prefixes = listOf(listOf(remote), firstGroup, secondGroup)
+
+        assertEquals(exactGroup, topLocalTrack(prefixes + listOf(exactGroup), "glass"))
+        assertEquals(firstGroup, topLocalTrack(prefixes, "glass"))
+        assertEquals(null, topLocalTrack(prefixes, "harbor"))
+        assertEquals(null, topLocalTrack(listOf(listOf(remote)), "glass"))
+    }
+
+    @Test
     fun exactLocalRecordingComesFirstAndEditionsStaySeparate() {
         val studio = SearchTrack("server-a", "1", "A Song", "An Artist", "The Album", "", durationMs = 120_000)
         val local = studio.copy(provider = "library", id = "local", libraryId = "local", durationMs = 120_450)

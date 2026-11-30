@@ -11,7 +11,7 @@ internal val startPages = listOf(PlayerScreen.LIBRARY, PlayerScreen.CAROUSEL)
 internal const val START_PAGE_PREFERENCE = "start-page"
 internal fun storedStartPage(value: Any?): PlayerScreen =
     startPages.firstOrNull { it.name == value } ?: PlayerScreen.LIBRARY
-internal data class PlayerQueueItem(val id: String, val title: String, val artist: String? = null)
+internal data class PlayerQueueItem(val id: String, val title: String, val artist: String? = null, val albumKey: String? = null)
 internal data class PlayerPresentation(
     val id: String? = null, val title: String = "", val artist: String? = null, val album: String? = null,
     val connected: Boolean = false, val playing: Boolean = false, val buffering: Boolean = false, val ended: Boolean = false,
@@ -29,6 +29,7 @@ internal data class PlayerPresentation(
     val libraryId: String? = null,
 ) {
     val hasSong get() = id?.startsWith("evanna:local:") == true
+    val albumKey get() = queue.getOrNull(queueIndex)?.albumKey
 }
 
 internal fun playerDestination(stack: List<PlayerScreen>, target: PlayerScreen): List<PlayerScreen> {

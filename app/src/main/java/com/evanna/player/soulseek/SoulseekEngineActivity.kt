@@ -144,7 +144,7 @@ class SoulseekEngineActivity : ComponentActivity() {
             var busyText by remember { mutableStateOf("Working…") }
             var signingOut by remember { mutableStateOf(false) }
             var pendingTracks by remember { mutableStateOf<List<String>?>(null) }
-            var message by remember { mutableStateOf("Sign in with an existing Soulseek account.") }
+            var message by remember { mutableStateOf("") }
             var files by remember { mutableStateOf(emptyList<JSONObject>()) }
             var albumFiles by remember { mutableStateOf<List<JSONObject>?>(null) }
             var selected by remember { mutableStateOf(emptySet<String>()) }
@@ -406,7 +406,7 @@ class SoulseekEngineActivity : ComponentActivity() {
             val account = loginProfile.takeIf { connected } ?: remembered.takeUnless { downloads.running }
             val colors = EvannaDesign.colorScheme
 
-            LazyColumn(Modifier.fillMaxSize().background(colors.background).systemBarsPadding().imePadding().padding(horizontal = 20.dp),
+            LazyColumn(Modifier.fillMaxSize().background(colors.background).systemBarsPadding().imePadding().padding(horizontal = 16.dp),
                 contentPadding = PaddingValues(bottom = 20.dp)) {
                 item {
                     ScreenHeader("Soulseek", ::finish)
@@ -445,6 +445,7 @@ class SoulseekEngineActivity : ComponentActivity() {
                                 connect(saved, save = false, fromStorage = true)
                             }) { Text("Retry") }
                         } else {
+                            Text("Sign in with an existing Soulseek account.", color = colors.onSurfaceVariant)
                             OutlinedTextField(username, { username = it.take(100) }, "Soulseek username", Modifier.fillMaxWidth())
                             OutlinedTextField(password, { password = it.take(256) }, "Soulseek password", Modifier.fillMaxWidth(), secret = true)
                             SwitchRow("Remember login on this device", checked = rememberLogin, enabled = !busy) { rememberLogin = it }

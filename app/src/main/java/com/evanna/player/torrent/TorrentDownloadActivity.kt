@@ -11,10 +11,13 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -66,6 +69,7 @@ class TorrentDownloadActivity : ComponentActivity() {
         private var scrollOffset = 0
     }
 
+    @OptIn(ExperimentalLayoutApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val app = applicationContext
@@ -181,12 +185,14 @@ class TorrentDownloadActivity : ComponentActivity() {
             val busy = request != null || adding
             val torrent = preview
             LazyColumn(Modifier.fillMaxSize().background(EvannaDesign.colorScheme.background)
-                .systemBarsPadding().padding(20.dp), state = scroll, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                .systemBarsPadding().imePadding(), state = scroll,
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                item { ScreenHeader("Torrents", ::finish) }
                 item {
-                    ScreenHeader("Torrents", ::finish)
                     TextButton(onClick = { openDownloads() }) { Text("View downloads") }
                     OutlinedTextField(magnet, { magnet = it.take(8192) }, "Magnet link", Modifier.fillMaxWidth(), enabled = !busy)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(onClick = {
                             val link = magnet.trim()
                             val allowMetered = metered

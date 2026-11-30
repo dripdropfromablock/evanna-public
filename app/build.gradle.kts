@@ -29,8 +29,8 @@ android {
         applicationId = "com.evanna.player"
         minSdk = 28
         targetSdk = 36
-        versionCode = 9
-        versionName = "1.7.1"
+        versionCode = 10
+        versionName = "1.7.2"
         testInstrumentationRunner = "com.evanna.player.playback.UsbAdapterProbe"
         if (!splitApks) ndk { abiFilters += if (sourcesQa) "x86_64" else "arm64-v8a" }
         externalNativeBuild { cmake { arguments += "-DANDROID_STL=c++_shared" } }

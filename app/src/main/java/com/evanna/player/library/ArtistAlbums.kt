@@ -41,7 +41,7 @@ internal fun LibraryAlbumCard(group: LibraryGroup, revision: Int, modifier: Modi
         Column {
             Row(clickable.fillMaxWidth().heightIn(min = 60.dp).padding(vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically) {
-                LibraryArtwork(album.key, revision, Modifier.size(48.dp), cover) {
+                LibraryArtwork(album.key, revision, Modifier.size(48.dp), cover, albumKey = album.key) {
                     artwork.album(album, ArtworkSize.MEDIUM)
                 }
                 Column(Modifier.weight(1f).padding(start = 12.dp)) {
@@ -54,7 +54,7 @@ internal fun LibraryAlbumCard(group: LibraryGroup, revision: Int, modifier: Modi
             HorizontalDivider(Modifier.padding(start = 60.dp), color = EvannaDesign.colorScheme.outlineVariant.copy(alpha = 0.32f))
         }
     } else Column(clickable.padding(vertical = 4.dp)) {
-        LibraryArtwork(album.key, revision, Modifier.fillMaxWidth().aspectRatio(1f), cover) {
+        LibraryArtwork(album.key, revision, Modifier.fillMaxWidth().aspectRatio(1f), cover, albumKey = album.key) {
             artwork.album(album, ArtworkSize.MEDIUM)
         }
         Text(title, style = EvannaDesign.typography.titleSmall.copy(fontSize = 15.sp, lineHeight = 20.sp),

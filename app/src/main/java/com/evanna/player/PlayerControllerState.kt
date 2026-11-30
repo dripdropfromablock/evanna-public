@@ -2,6 +2,7 @@ package com.evanna.player
 
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import com.evanna.player.library.AlbumIdentity
 import com.evanna.player.playback.EvannaPlayer
 
 /** Presentation only; the session remains the single source of playback state. */
@@ -17,7 +18,11 @@ internal fun playerPresentation(player: Player): PlayerPresentation {
     } else (0 until itemCount).toList()
     val items = order.map { index ->
         val item = player.getMediaItemAt(index)
-        PlayerQueueItem(item.mediaId, item.mediaMetadata.title?.toString() ?: "Local audio file", item.mediaMetadata.artist?.toString())
+        val metadata = item.mediaMetadata
+        val album = metadata.albumTitle?.toString()?.takeIf(String::isNotEmpty)
+        val albumArtist = metadata.albumArtist?.toString()?.takeIf(String::isNotEmpty)
+        val albumKey = if (album != null || albumArtist != null) AlbumIdentity(album, albumArtist).key else null
+        PlayerQueueItem(item.mediaId, metadata.title?.toString() ?: "Local audio file", metadata.artist?.toString(), albumKey)
     }.filter { it.id.startsWith("evanna:local:queue:") }
     val currentId = player.currentMediaItem?.mediaId
     return PlayerPresentation(id = currentId, title = player.mediaMetadata.title?.toString().orEmpty(),

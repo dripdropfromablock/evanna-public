@@ -346,11 +346,15 @@ internal fun MusicSearchScreen(
                     SingleChoiceSegmentedButtonRow(SearchCategory.entries.map { it.label }, category.ordinal,
                         { category = SearchCategory.entries[it] }, modifier = Modifier.fillMaxWidth().padding(top = 6.dp))
                 }
-                message?.let { item { SearchNote(it) } }
                 val matched = rootProviders.mapNotNull { rootResults[it.id]?.matches }
                 val artists = matched.flatMap { it.artists }.groupBy { normalizedTag(it.name) }.values
                 val albums = matched.flatMap { it.releases }.groupBy { normalizedTag(it.title) to normalizedTag(it.artist) }.values
                 val tracks = groupSearchRecordings(matched.flatMap { it.tracks } + soundImageResults.tracks)
+                val featured = if (category == SearchCategory.ALL) topLocalTrack(tracks, input) else null
+                if (featured != null) item(key = trackKey(featured.first())) {
+                    SearchTrackRow(featured, ::label, { select(featured) }, { go(SearchPage.Track(featured)) })
+                }
+                message?.let { item { SearchNote(it) } }
                 if (category == SearchCategory.ALL || category == SearchCategory.ARTISTS) {
                     val ranked = artists.sortedBy { searchRank(it.first().name, input) }
                     artists(ranked, limit(category), ::label) { go(SearchPage.Artist(it)) }
@@ -362,12 +366,13 @@ internal fun MusicSearchScreen(
                     showMore(ranked.size, category, SearchCategory.ALBUMS) { category = it }
                 }
                 if (category == SearchCategory.ALL || category == SearchCategory.TRACKS) {
-                    val ranked = tracks.sortedBy { searchRank(it.first().title, input) }
+                    val ranked = tracks.filter { it !== featured }.sortedBy { searchRank(it.first().title, input) }
+                    val featuredCount = if (featured != null) 1 else 0
                     if (ranked.isNotEmpty()) item { SearchHeading("Tracks") }
-                    items(ranked.take(limit(category)), key = { trackKey(it.first()) }) { copies ->
+                    items(ranked.take(limit(category) - featuredCount), key = { trackKey(it.first()) }) { copies ->
                         SearchTrackRow(copies, ::label, { select(copies) }, { go(SearchPage.Track(copies)) })
                     }
-                    showMore(ranked.size, category, SearchCategory.TRACKS) { category = it }
+                    showMore(tracks.size, category, SearchCategory.TRACKS) { category = it }
                     when {
                         soundImageLoading -> item { SearchNote("Searching SoundImage…") }
                         soundImageProblem != null -> item {
@@ -464,17 +469,6 @@ private fun rememberProviderAnswers(
 }
 
 private fun limit(category: SearchCategory) = if (category == SearchCategory.ALL) 5 else Int.MAX_VALUE
-
-private fun searchRank(name: String, query: String): Int {
-    val key = normalizedTag(name).orEmpty()
-    val terms = normalizedTag(query).orEmpty()
-    return when {
-        key == terms -> 0
-        key.startsWith(terms) -> 1
-        terms in key -> 2
-        else -> 3
-    }
-}
 
 private fun LazyListScope.showMore(size: Int, category: SearchCategory, section: SearchCategory, select: (SearchCategory) -> Unit) {
     if (size > limit(category)) item { TextButton(onClick = { select(section) }) { Text("All ${section.label.lowercase()}") } }

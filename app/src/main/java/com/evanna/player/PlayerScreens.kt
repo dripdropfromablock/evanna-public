@@ -318,7 +318,7 @@ internal fun MiniPlayer(state: PlayerPresentation, cover: Bitmap?, onOpen: () ->
                 }
                 .padding(start = 16.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 ArtworkImage(cover, Modifier.size(38.dp).dockingCover(motion, flying, mini = true)
-                    .shadow(2.dp, RoundedCornerShape(8.dp)), RoundedCornerShape(8.dp))
+                    .shadow(2.dp, RoundedCornerShape(8.dp)), RoundedCornerShape(8.dp), albumKey = state.albumKey)
                 Column(Modifier.padding(start = 10.dp, top = 4.dp, bottom = 4.dp).pressScale(openPress)) {
                     Text(state.title.ifBlank { "Local audio file" }, style = EvannaDesign.typography.bodyLarge.copy(fontSize = 15.sp, lineHeight = 20.sp),
                         fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)

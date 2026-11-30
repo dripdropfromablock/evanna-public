@@ -14,6 +14,26 @@ import kotlin.math.abs
 
 internal val SearchTrack.playable get() = libraryId != null || streamUrl != null || sourceRef != null
 
+internal fun searchRank(name: String, query: String): Int {
+    val key = normalizedTag(name).orEmpty()
+    val terms = normalizedTag(query).orEmpty()
+    return when {
+        key == terms -> 0
+        key.startsWith(terms) -> 1
+        terms in key -> 2
+        else -> 3
+    }
+}
+
+internal fun topLocalTrack(tracks: List<List<SearchTrack>>, query: String): List<SearchTrack>? {
+    if (normalizedTag(query) == null) return null
+    return tracks.asSequence()
+        .filter { it.first().libraryId != null }
+        .map { it to searchRank(it.first().title, query) }
+        .filter { (_, rank) -> rank <= 1 }
+        .minByOrNull { (_, rank) -> rank }?.first
+}
+
 private fun sameRecording(left: SearchTrack, right: SearchTrack): Boolean {
     if (left.provider == right.provider && left.id == right.id) return true
     val artist = normalizedTag(left.artist)

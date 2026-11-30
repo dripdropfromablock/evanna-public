@@ -608,7 +608,8 @@ private fun CarouselBrowser(
                         val pageOffset = remember(pager, page) {
                             { ((page - pager.currentPage) - pager.currentPageOffsetFraction).coerceIn(-3f, 3f) }
                         }
-                        CarouselAlbumCard(group, group?.let(::selectedAlbum)?.let(covers::get)?.bitmap, side,
+                        val album = group?.let(::selectedAlbum)
+                        CarouselAlbumCard(album, album?.let(covers::get), side,
                             pageOffset = pageOffset, modifier = Modifier.graphicsLayer {
                                 if (!reducedMotion) {
                                     val scale = 1f - abs(pageOffset()).coerceAtMost(1f) * 0.14f
@@ -666,7 +667,8 @@ private fun CarouselBrowser(
                             val pageOffset = remember(pager, page) {
                                 { ((page - pager.currentPage) - pager.currentPageOffsetFraction).coerceIn(-3f, 3f) }
                             }
-                            CarouselAlbumCard(group, group?.let(::selectedAlbum)?.let(covers::get)?.bitmap, cardWidth,
+                            val album = group?.let(::selectedAlbum)
+                            CarouselAlbumCard(album, album?.let(covers::get), cardWidth,
                                 pageOffset = pageOffset, modifier = Modifier.graphicsLayer {
                                 if (progress > 0f && page == pager.settledPage) alpha = 0f
                                 if (!reducedMotion) {
@@ -686,7 +688,7 @@ private fun CarouselBrowser(
                     }
                     if (progress > 0f) {
                         ExpandingCarouselAlbum(
-                            centered, centeredCover?.bitmap, progress, captionHeight,
+                            centered, centeredAlbum, centeredCover, progress, captionHeight,
                             coverHeight = lerpDp(cardWidth, pinnedHeight, progress),
                             modifier = Modifier.align(Alignment.TopCenter).offset(y = lerpDp(57.dp, 0.dp, progress))
                                 .width(headerWidth).height(headerHeight).semantics {
@@ -835,7 +837,8 @@ internal fun AlbumEditionPicker(album: AlbumIdentity, editions: List<AlbumEditio
  */
 @Composable
 private fun ExpandingCarouselAlbum(
-    group: LibraryGroup?, cover: Bitmap?, progress: Float, captionHeight: Dp, coverHeight: Dp, modifier: Modifier,
+    group: LibraryGroup?, album: AlbumIdentity?, loaded: CarouselCover?, progress: Float, captionHeight: Dp,
+    coverHeight: Dp, modifier: Modifier,
 ) {
     val colors = EvannaDesign.colorScheme
     val listColor = colors.surfaceContainer
@@ -851,7 +854,8 @@ private fun ExpandingCarouselAlbum(
     Surface(modifier, shape = frame, color = lerp(Color.Transparent, listColor, progress)) {
         Box(Modifier.fillMaxSize()) {
             val coverModifier = Modifier.fillMaxWidth().height(coverHeight)
-            if (cover == null) ArtworkImage(null, coverModifier, coverShape)
+            val cover = loaded?.bitmap
+            if (cover == null) ArtworkImage(null, coverModifier, coverShape, albumKey = album?.key, loading = loaded == null)
             else {
                 val image = remember(cover) { cover.asImageBitmap() }
                 Image(image, contentDescription = null, modifier = coverModifier.clip(coverShape), contentScale = ContentScale.Crop)
@@ -874,12 +878,12 @@ private fun ExpandingCarouselAlbum(
  */
 @Composable
 private fun CarouselAlbumCard(
-    group: LibraryGroup?, shown: Bitmap?, width: Dp,
+    album: AlbumIdentity?, loaded: CarouselCover?, width: Dp,
     pageOffset: () -> Float, modifier: Modifier, onClick: () -> Unit, onDoubleClick: (() -> Unit)?,
 ) {
     Box(modifier.width(width).aspectRatio(1f).shadow(14.dp, CarouselCoverShape, clip = false)
         .combinedClickable(interactionSource = null, indication = null,
-            enabled = group != null, onClick = onClick, onDoubleClick = onDoubleClick)) {
+            enabled = album != null, onClick = onClick, onDoubleClick = onDoubleClick)) {
         run {
             val dim = Modifier.drawWithContent {
                 drawContent()
@@ -887,6 +891,8 @@ private fun CarouselAlbumCard(
                 if (away > 0.01f) drawRect(Color.Black.copy(alpha = 0.42f * away))
             }
             val cover = Modifier.fillMaxSize()
+            val shown = loaded?.bitmap
+            val albumKey = album?.key
 
             if (Build.VERSION.SDK_INT >= 31) {
                 val density = LocalDensity.current
@@ -901,7 +907,7 @@ private fun CarouselAlbumCard(
                     shape = CarouselCoverShape
                     clip = true
                     renderEffect = blurSteps[blurStep]
-                }.then(dim), CarouselCoverShape)
+                }.then(dim), CarouselCoverShape, albumKey = albumKey, loading = loaded == null)
             } else {
                 val soften by remember(pageOffset) { derivedStateOf { abs(pageOffset()) >= 0.60f } }
                 val softened = remember(shown) {
@@ -911,7 +917,8 @@ private fun CarouselAlbumCard(
                             (it.height * scale).toInt().coerceAtLeast(1), true)
                     }
                 }
-                ArtworkImage(if (soften) softened ?: shown else shown, cover.clip(CarouselCoverShape).then(dim), CarouselCoverShape)
+                ArtworkImage(if (soften) softened ?: shown else shown, cover.clip(CarouselCoverShape).then(dim),
+                    CarouselCoverShape, albumKey = albumKey, loading = loaded == null)
             }
         }
     }
